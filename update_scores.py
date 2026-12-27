@@ -95,7 +95,7 @@ def load_pointercrate():
 
     players, levels = {}, {}
 
-    def add_list(d, plist):
+        def add_list(d, plist):
         levels[d["position"]] = {"id": d["id"], "name": d["name"]}
         for p in plist:
             e = players.setdefault(p["id"], {"name": p["name"], "levels": {}})
@@ -113,3 +113,161 @@ def load_pointercrate():
         add_list(d, plist)
 
     return players, levels
+
+
+def score_players(M):
+    N, K = M.shape
+    nn = M.sum(1)
+    v = M.sum(0)
+    pos = np.arange(1, K + 1, dtype=float)
+    A = np.vstack([np.log(pos), np.ones(K)]).T
+    coef = np.linalg.lstsq(A, np.log(v + 1), rcond=None)[0]
+    expected = np.exp(A @ coef) - 1
+    W = np.exp(-pos / 30) * np.clip((v / np.maximum(expected, 1)) ** 0.5, 0.5, 1.0)
+
+    h = M.argmax(1)
+    X = M * W
+    tot = X.sum(1)
+    shared_w = X @ M.T
+    shared_n = M @ M.T
+    C = np.hstack([np.zeros((N, 1)), np.cumsum(M, axis=1)])
+    x_harder = C[:, h]
+    ui = nn[:, None] - shared_n
+    uk = nn[None, :] - shared_n
+    with np.errstate(divide="ignore", invalid="ignore"):
+        a = 1 - shared_w / tot[:, None]
+        b = 1 - shared_w / tot[None, :]
+        m = np.maximum(a, b)
+        pct = np.where(m > 1e-9, (a - b) / m, 0.0)
+    x_extra = np.maximum(ui, uk)
+    shared = pct * (1 + x_extra) / (2 + x_extra)
+    hi, hk = h[:, None], h[None, :]
+    nov = NO_OVERLAP_FACTOR * np.where(hi < hk, x_harder / (1 + x_harder),
+                                       np.where(hi > hk, -(x_harder.T / (1 + x_harder.T)), 0.0))
+    lam = np.clip(np.maximum(shared_w / tot[:, None], shared_w / tot[None, :]), 0, 1)
+    margin = (1 - lam) * nov + lam * shared
+    np.fill_diagonal(margin, 0)
+    return 100 + 100 * margin.sum(1) / max(N - 1, 1)
+
+
+def fit_map(x, y):
+    order = np.argsort(x, kind="stable")
+    xs, ys = x[order], y[order].astype(float)
+    blocks = []
+    for i in range(len(ys)):
+        blocks.append([ys[i], 1])
+        while len(blocks) > 1 and blocks[-2][0] > blocks[-1][0]:
+            a = blocks.pop(); c = blocks.pop()
+            n = a[1] + c[1]
+            blocks.append([(a[0] * a[1] + c[0] * c[1]) / n, n])
+    fit = np.concatenate([[b[0]] * b[1] for b in blocks])
+    ux = np.unique(xs)
+    uy = np.array([fit[xs == u].mean() for u in ux])
+    return {"ux": [float(a) for a in ux], "uy": [float(a) for a in uy]}
+
+
+def apply_map(m, s):
+    ux, uy = np.array(m["ux"]), np.array(m["uy"])
+    s = np.asarray(s, float)
+    out = np.interp(s, ux, uy)
+    out = np.where(s < ux[0], uy[0] + (s - ux[0]), out)
+    return np.where(s > ux[-1], uy[-1] + (s - ux[-1]), out)
+
+
+def set_hash(level_ids):
+    return hashlib.md5(",".join(sorted(str(i) for i in level_ids)).encode()).hexdigest()[:12]
+
+
+def historical_scores(pids, hashes, scores, today):
+    state = None
+    if os.path.exists(STATE_PATH):
+        with open(STATE_PATH, encoding="utf-8") as f:
+            state = json.load(f)
+    if state is None:
+        new_state = {"baseline": today, "snap": {"date": today, "hash": dict(zip(pids, hashes)),
+                                                "score": dict(zip(pids, map(float, scores)))},
+                     "maps": [], "adjusted": dict(zip(pids, map(float, scores)))}
+        return dict(zip(pids, map(float, scores))), {"baseline": today, "steps": 0, "provisional": False}, new_state
+
+    snap = state["snap"]
+    idx = [i for i, p in enumerate(pids) if p in snap["hash"] and snap["hash"][p] == hashes[i]]
+    if len(idx) >= MIN_FIT_PLAYERS:
+        x = np.array([scores[i] for i in idx])
+        y = np.array([snap["score"][pids[i]] for i in idx])
+        step = fit_map(x, y)
+    else:
+        step = {"ux": [0.0, 200.0], "uy": [0.0, 200.0]}
+    chain = [step] + list(reversed(state["maps"]))
+    hist = {}
+    for i, p in enumerate(pids):
+        prev = state["adjusted"].get(p)
+        if p in snap["hash"] and snap["hash"][p] == hashes[i] and prev is not None:
+            hist[p] = prev
+            continue
+        s = np.array([scores[i]])
+        for m in chain:
+            s = apply_map(m, s)
+        val = float(s[0])
+        if prev is not None:
+            val = max(val, prev)
+        hist[p] = val
+    info = {"baseline": state["baseline"], "steps": len(state["maps"]), "provisional": True,
+            "unchanged_players_used": len(idx)}
+    new_state = None
+    days = (date.fromisoformat(today) - date.fromisoformat(snap["date"])).days
+    if days >= SNAPSHOT_EVERY_DAYS and len(idx) >= MIN_FIT_PLAYERS:
+        new_state = {"baseline": state["baseline"],
+                     "snap": {"date": today, "hash": dict(zip(pids, hashes)),
+                              "score": dict(zip(pids, map(float, scores)))},
+                     "maps": state["maps"] + [step], "adjusted": dict(hist)}
+        info.update(steps=len(new_state["maps"]), snapshot_taken=True)
+    return hist, info, new_state
+
+
+def main():
+    players, levels = load_pointercrate()
+    if not players:
+        sys.exit("no data - not overwriting scores.json")
+    K = max(levels)
+    pids = sorted(players)
+    M = np.zeros((len(pids), K))
+    for i, p in enumerate(pids):
+        for pos in players[p]["levels"]:
+            if 1 <= pos <= K:
+                M[i, pos - 1] = 1
+    keep = M.sum(1) > 0
+    pids = [p for p, k in zip(pids, keep) if k]
+    M = M[keep]
+    scores = score_players(M)
+    hashes = [set_hash(players[p]["levels"].values()) for p in pids]
+    today = AS_OF or datetime.now(timezone.utc).date().isoformat()
+    hist, info, new_state = historical_scores(pids, hashes, scores, today)
+
+    rows = []
+    for i, p in enumerate(pids):
+        h = int(M[i].argmax()) + 1
+        rows.append({"id": p, "name": players[p]["name"], "score": round(float(scores[i]), 2),
+                     "hist": round(float(hist[p]), 2), "clears": int(M[i].sum()),
+                     "hardest": {"position": h, "name": levels.get(h, {}).get("name", "?")}})
+    rows.sort(key=lambda r: -r["score"])
+
+    if os.path.exists(SCORES_PATH):
+        with open(SCORES_PATH, encoding="utf-8") as f:
+            old = json.load(f)
+        if old.get("players") == rows and new_state is None:
+            print("no changes - skipping write")
+            return
+
+    out = {"updated": datetime.now(timezone.utc).isoformat(timespec="seconds"), "source": SOURCE,
+           "levels": K, "player_count": len(rows), "historical": info, "players": rows}
+    os.makedirs(OUT_DIR, exist_ok=True)
+    for path, obj in ((SCORES_PATH, out),) + (((STATE_PATH, new_state),) if new_state else ()):
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    print("wrote %s: %d players, %d levels, historical %s" % (SCORES_PATH, len(rows), K, info))
+
+
+if __name__ == "__main__":
+    main()
