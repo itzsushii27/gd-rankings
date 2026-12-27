@@ -719,123 +719,138 @@ details summary { cursor:pointer }
       : "Current points are based strictly on the active Top 150 (Main + Extended List). Click any player for their full record list.";
   }
 
+    function renderLegend() {
+    const legend = $("legend");
+    legend.replaceChildren();
+    const table = sub === "current" ? TIERS : HIST_TIERS;
+    table.forEach((t) => {
+      const s = document.createElement("span");
+      s.append(gem(t[1], t[0] === "Obsidian"), document.createTextNode(t[0] + " " + t[2][0] + "+"));
+      s.querySelector("svg").style.width = s.querySelector("svg").style.height = "18px";
+      legend.append(s);
+    });
+  }
+
+  function render() {
+    renderHead();
+    renderLegend();
+    const all = lists[sub] || [];
+    const q = query.trim().toLowerCase();
+    const rows = q ? all.filter((p) => {
+      const hObj = sub === "current" ? p.hardest : (p.hist_hardest || p.hardest);
+      return p.name.toLowerCase().includes(q) || hObj.name.toLowerCase().includes(q);
+    }) : all;
+
+    const pages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
+    if (page > pages) page = pages;
+    const start = (page - 1) * PAGE_SIZE;
+    const slice = rows.slice(start, start + PAGE_SIZE);
+
+    const body = $("rows");
+    body.replaceChildren(...slice.map((p) => {
+      const tr = document.createElement("tr");
+      tr.addEventListener("click", () => openPlayer(p));
+      const tObj = sub === "current" ? p.curTier : p.histTier;
+      const hObj = sub === "current" ? p.hardest : (p.hist_hardest || p.hardest);
+
+      const tierCell = document.createElement("td");
+      const wrap = document.createElement("span");
+      wrap.className = "tier";
+      wrap.title = tObj.name + " " + tObj.sub;
+      wrap.append(gem(tObj.color, tObj.name === "Obsidian"), document.createTextNode(tObj.sub));
+      tierCell.append(wrap);
+
+      if (sub === "current") {
+        tr.append(td("rank", "#" + p.rank), td("player", p.name), td("lvl", hObj.name),
+                  td("num pos", "#" + hObj.position), td("num score", fmt(p.score)), tierCell);
+      } else {
+        tr.append(td("rank", "#" + p.histRank), td("player", p.name), td("lvl", hObj.name),
+                  td("num pos", "#" + hObj.position), td("num score", fmt(p.hist)), tierCell);
+      }
+      return tr;
+    }));
+
+    const empty = $("empty");
+    if (!data) { empty.hidden = false; empty.textContent = "No scores yet. Run update_scores.py to create scores.json."; }
+    else if (!rows.length) { empty.hidden = false; empty.textContent = "No players match “" + query + "”."; }
+    else empty.hidden = true;
+
+    renderPager(pages);
+    $("count").textContent = rows.length
+      ? "Showing " + (start + 1) + "–" + (start + slice.length) + " of " + rows.length.toLocaleString() + " players"
+      : "";
+    $("note").textContent = sub === "historical"
+      ? "Historical score includes all Main, Extended, and Legacy List records and is adjusted for inflation. Click any player for their full record list."
+      : "Current points are based strictly on the active Top 150 (Main + Extended List). Click any player for their full record list.";
+  }
+
   function renderPager(pages) {
     const box = $("pager");
     box.replaceChildren();
-
     if (pages <= 1) return;
-
-    const btn = (label,p,opts={}) => {
+    const btn = (label, p, opts = {}) => {
       const b = document.createElement("button");
-      b.type = "button";
-      b.textContent = label;
+      b.type = "button"; b.textContent = label;
       if (opts.cur) b.className = "cur";
       if (opts.disabled) b.disabled = true;
-      b.addEventListener("click",() => {
-        page = p;
-        render();
-        window.scrollTo({top:0,behavior:"smooth"});
-      });
+      b.addEventListener("click", () => { page = p; render(); window.scrollTo({ top: 0, behavior: "smooth" }); });
       return b;
     };
-
-    box.append(btn("‹",page-1,{disabled:page===1}));
-
-    const want = new Set([1,pages,page-2,page-1,page,page+1,page+2]);
+    box.append(btn("‹", page - 1, { disabled: page === 1 }));
+    const want = new Set([1, pages, page - 2, page - 1, page, page + 1, page + 2]);
     let prev = 0;
-
-    [...want].filter(n => n>=1 && n<=pages).sort((a,b)=>a-b).forEach(n => {
-      if (n-prev>1) {
-        const g = document.createElement("span");
-        g.className = "gap";
-        g.textContent = "…";
-        box.append(g);
-      }
-
-      box.append(btn(String(n),n,{cur:n===page}));
+    [...want].filter((n) => n >= 1 && n <= pages).sort((a, b) => a - b).forEach((n) => {
+      if (n - prev > 1) { const g = document.createElement("span"); g.className = "gap"; g.textContent = "…"; box.append(g); }
+      box.append(btn(String(n), n, { cur: n === page }));
       prev = n;
     });
+    box.append(btn("›", page + 1, { disabled: page === pages }));
+  }
 
-    box.append(btn("›",page+1,{disabled:page===pages}));
+  function renderStatus() {
+    const s = $("status");
+    if (!data) { s.textContent = lastOk ? "" : "Waiting for scores…"; return; }
+    const mins = Math.max(0, Math.round((Date.now() - new Date(data.updated).getTime()) / 60000));
+    const age = mins < 1 ? "just now" : mins < 60 ? mins + " min ago" : Math.round(mins / 60) + " h ago";
+    const total = sub === "current" ? (data.active_player_count || lists.current.length) : data.player_count;
+    s.textContent = "Updated " + age + " · " + total.toLocaleString() + " players";
   }
 
   async function load() {
     try {
-      const res = await fetch(DATA_URL + "?t=" + Date.now(),{cache:"no-store"});
+      const res = await fetch(DATA_URL + "?t=" + Date.now(), { cache: "no-store" });
       if (!res.ok) throw new Error("HTTP " + res.status);
-
       data = await res.json();
+      lastOk = Date.now();
       buildLists();
       render();
-
-      const mins = Math.max(0,Math.round((Date.now()-new Date(data.updated).getTime())/60000));
-      const age = mins < 1 ? "just now" : mins < 60 ? mins + " min ago" : Math.round(mins/60) + " h ago";
-
-      const total = sub === "current"
-        ? (data.active_player_count || lists.current.length)
-        : (data.player_count || data.players.length);
-
-      $("status").textContent = "Updated " + age + " · " + total.toLocaleString() + " players";
-
-    } catch(e) {
-      $("status").textContent = "Couldn't load scores.json: " + e.message;
-      console.error(e);
+    } catch (e) {
+      if (!data) $("status").textContent = "Couldn't load scores.";
+      else $("status").textContent = "Couldn't refresh - showing the last scores.";
+      render();
+      return;
     }
+    renderStatus();
   }
 
-  document.querySelectorAll(".sub").forEach(b => b.addEventListener("click",() => {
-    sub = b.dataset.sub;
-    page = 1;
-
-    document.querySelectorAll(".sub").forEach(x => {
-      x.classList.toggle("active",x===b);
-      x.setAttribute("aria-selected",x===b ? "true" : "false");
+  document.querySelectorAll(".sub").forEach((b) => b.addEventListener("click", () => {
+    sub = b.dataset.sub; page = 1;
+    document.querySelectorAll(".sub").forEach((x) => {
+      x.classList.toggle("active", x === b); x.setAttribute("aria-selected", x === b ? "true" : "false");
     });
-
     render();
-    if (data) {
-      const total = sub === "current"
-        ? (data.active_player_count || lists.current.length)
-        : (data.player_count || data.players.length);
-      $("status").textContent = total.toLocaleString() + " players";
-    }
+    renderStatus();
   }));
-
-  $("q").addEventListener("input",e => {
-    query = e.target.value;
-    page = 1;
-    render();
-  });
-
-  $("closeModal").addEventListener("click",() => {
-    $("modalBg").hidden = true;
-  });
-
-  $("modalBg").addEventListener("click",e => {
-    if (e.target === $("modalBg")) $("modalBg").hidden = true;
-  });
-
-  document.addEventListener("keydown",e => {
-    if (e.key === "Escape") $("modalBg").hidden = true;
-  });
-
-  TIERS.forEach(t => {
-    const s = document.createElement("span");
-    const g = gem(t[1],t[0] === "Obsidian");
-    g.style.width = g.style.height = "18px";
-    s.append(g,document.createTextNode(t[0] + " " + t[2][0] + "+"));
-    $("legend").append(s);
-  });
+  $("q").addEventListener("input", (e) => { query = e.target.value; page = 1; render(); });
+  $("closeModal").addEventListener("click", () => { $("modalBg").hidden = true; });
+  $("modalBg").addEventListener("click", (e) => { if (e.target === $("modalBg")) $("modalBg").hidden = true; });
 
   render();
   load();
-
-  setInterval(load,60000);
-  document.addEventListener("visibilitychange",() => {
-    if (!document.hidden) load();
-  });
+  setInterval(load, POLL_MS);
+  setInterval(renderStatus, 30000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
 })();
 </script>
-
 </body>
 </html>
