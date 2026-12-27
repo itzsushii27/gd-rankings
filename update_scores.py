@@ -95,7 +95,7 @@ def load_pointercrate():
 
     players, levels = {}, {}
 
-            def add_list(d, plist):
+    def add_list(d, plist):
         levels[d["position"]] = {"id": d["id"], "name": d["name"]}
         for p in plist:
             e = players.setdefault(p["id"], {"name": p["name"], "levels": {}})
@@ -113,6 +113,7 @@ def load_pointercrate():
         add_list(d, plist)
 
     return players, levels
+
 
 def score_players(M):
     N, K = M.shape
