@@ -95,7 +95,7 @@ def load_pointercrate():
 
     players, levels = {}, {}
 
-        def add_list(d, plist):
+            def add_list(d, plist):
         levels[d["position"]] = {"id": d["id"], "name": d["name"]}
         for p in plist:
             e = players.setdefault(p["id"], {"name": p["name"], "levels": {}})
@@ -113,7 +113,6 @@ def load_pointercrate():
         add_list(d, plist)
 
     return players, levels
-
 
 def score_players(M):
     N, K = M.shape
@@ -149,7 +148,6 @@ def score_players(M):
     np.fill_diagonal(margin, 0)
     return 100 + 100 * margin.sum(1) / max(N - 1, 1)
 
-
 def fit_map(x, y):
     order = np.argsort(x, kind="stable")
     xs, ys = x[order], y[order].astype(float)
@@ -165,7 +163,6 @@ def fit_map(x, y):
     uy = np.array([fit[xs == u].mean() for u in ux])
     return {"ux": [float(a) for a in ux], "uy": [float(a) for a in uy]}
 
-
 def apply_map(m, s):
     ux, uy = np.array(m["ux"]), np.array(m["uy"])
     s = np.asarray(s, float)
@@ -173,10 +170,8 @@ def apply_map(m, s):
     out = np.where(s < ux[0], uy[0] + (s - ux[0]), out)
     return np.where(s > ux[-1], uy[-1] + (s - ux[-1]), out)
 
-
 def set_hash(level_ids):
     return hashlib.md5(",".join(sorted(str(i) for i in level_ids)).encode()).hexdigest()[:12]
-
 
 def historical_scores(pids, hashes, scores, today):
     state = None
@@ -223,7 +218,6 @@ def historical_scores(pids, hashes, scores, today):
         info.update(steps=len(new_state["maps"]), snapshot_taken=True)
     return hist, info, new_state
 
-
 def main():
     players, levels = load_pointercrate()
     if not players:
@@ -267,7 +261,6 @@ def main():
             json.dump(obj, f, ensure_ascii=False)
         os.replace(tmp, path)
     print("wrote %s: %d players, %d levels, historical %s" % (SCORES_PATH, len(rows), K, info))
-
 
 if __name__ == "__main__":
     main()
