@@ -225,6 +225,7 @@ def historical_scores(pids, hashes, scores, today):
 
 
 # ----------------------------------------------------------------------------- main
+# ----------------------------------------------------------------------------- main
 def main():
     try:
         players, levels = load_pointercrate() if SOURCE == "pointercrate" else load_aredl()
@@ -255,6 +256,14 @@ def main():
                      "hist": round(float(hist[p]), 2), "clears": int(M[i].sum()),
                      "hardest": {"position": h, "name": levels.get(h, {}).get("name", "?")}})
     rows.sort(key=lambda r: -r["score"])
+
+    if os.path.exists(SCORES_PATH):
+        with open(SCORES_PATH, encoding="utf-8") as f:
+            old = json.load(f)
+        if old.get("players") == rows and new_state is None:
+            print("no changes - skipping write")
+            return
+
     out = {"updated": datetime.now(timezone.utc).isoformat(timespec="seconds"), "source": SOURCE,
            "levels": K, "player_count": len(rows), "historical": info, "players": rows}
     os.makedirs(OUT_DIR, exist_ok=True)
