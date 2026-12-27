@@ -30,11 +30,12 @@
   table{width:100%;border-collapse:collapse;min-width:620px}
   th,td{padding:10px 12px;text-align:left;white-space:nowrap}
   th{position:sticky;top:0;background:var(--panel2);color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.6px;font-weight:600}
+  tbody tr{cursor:pointer}
   tbody tr:nth-child(even){background:rgba(255,255,255,.02)}
-  tbody tr:hover{background:rgba(122,162,255,.08)}
+  tbody tr:hover{background:rgba(122,162,255,.12)}
   td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
   td.rank{color:var(--muted);width:64px}
-  td.player{font-weight:600;max-width:280px;overflow:hidden;text-overflow:ellipsis}
+  td.player{font-weight:600;max-width:280px;overflow:hidden;text-overflow:ellipsis;color:#fff}
   td.lvl{max-width:260px;overflow:hidden;text-overflow:ellipsis}
   td.pos{color:var(--muted)}
   td.score{font-weight:700}
@@ -52,6 +53,23 @@
   .legend{display:flex;flex-wrap:wrap;gap:10px 18px;margin-top:10px}
   .legend span{display:inline-flex;align-items:center;gap:6px}
   .note{margin-top:14px;color:var(--muted);font-size:12.5px}
+  .modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.72);display:flex;align-items:center;justify-content:center;padding:16px;z-index:50}
+  .modal-bg[hidden]{display:none}
+  .modal{background:var(--panel);border:1px solid var(--line);border-radius:14px;max-width:560px;width:100%;max-height:85vh;display:flex;flex-direction:column;overflow:hidden}
+  .modal-hd{display:flex;align-items:center;justify-content:space-between;padding:16px 18px;border-bottom:1px solid var(--line);background:var(--panel2)}
+  .modal-hd h2{margin:0;font-size:18px}
+  .close-btn{background:none;border:0;color:var(--muted);font-size:22px;line-height:1;cursor:pointer;padding:2px 6px}
+  .close-btn:hover{color:#fff}
+  .modal-bd{padding:16px 18px;overflow-y:auto}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin-bottom:16px}
+  .stat{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+  .stat .lbl{font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px}
+  .stat .val{font-size:16px;font-weight:700;margin-top:2px;display:flex;align-items:center;gap:6px}
+  .lvl-list{list-style:none;margin:8px 0 0;padding:0;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+  .lvl-list li{display:flex;justify-content:space-between;gap:12px;padding:8px 12px;border-bottom:1px solid var(--line);font-size:14px}
+  .lvl-list li:last-child{border-bottom:0}
+  .lvl-list li:nth-child(even){background:rgba(255,255,255,.02)}
+  .badge{font-size:11px;padding:2px 6px;border-radius:4px;background:var(--panel2);color:var(--muted);border:1px solid var(--line)}
   @media (max-width:640px){ th.lvlpos,td.pos{display:none} header{padding:12px 14px} }
 </style>
 </head>
@@ -68,7 +86,7 @@
   </div>
 
   <div class="bar">
-    <input id="q" type="search" placeholder="Search a player…" autocomplete="off" aria-label="Search a player">
+    <input id="q" type="search" placeholder="Search a player or hardest level…" autocomplete="off" aria-label="Search a player or level">
     <span id="status" aria-live="polite">Loading…</span>
   </div>
 
@@ -89,13 +107,22 @@
   </details>
 </main>
 
+<div class="modal-bg" id="modalBg" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalName">
+    <div class="modal-hd">
+      <h2 id="modalName">Player</h2>
+      <button class="close-btn" id="closeModal" type="button" aria-label="Close">×</button>
+    </div>
+    <div class="modal-bd" id="modalBody"></div>
+  </div>
+</div>
+
 <script>
 (() => {
   const PAGE_SIZE = 50;
   const DATA_URL = "scores.json";
-  const POLL_MS = 60000;           // re-read scores.json every minute (the updater refreshes it offscreen)
+  const POLL_MS = 60000;
 
-  // [name, color, [start of I, start of II, start of III]]
   const TIERS = [
     ["Stone",    "#8a8f98", [0, 43, 46]],
     ["Copper",   "#b87333", [50, 53, 56]],
@@ -122,7 +149,7 @@
   }
 
   function gem(color, glow) {
-    const ns = "http://www.w3.org/2000/svg";
+    const ns = "http://w3.org" + "/2000/svg";
     const svg = document.createElementNS(ns, "svg");
     svg.setAttribute("viewBox", "0 0 24 24");
     svg.setAttribute("aria-hidden", "true");
@@ -139,7 +166,6 @@
     return svg;
   }
 
-  // ------------------------------------------------------------------ state
   let data = null;
   let lists = { current: [], historical: [] };
   let sub = "current", page = 1, query = "";
@@ -149,18 +175,86 @@
   const fmt = (x) => (Math.round(x * 10) / 10).toFixed(1);
 
   function buildLists() {
-    const players = data.players.map((p) => ({ ...p, tier: tierOf(p.score) }));
-    const cur = players.slice().sort((a, b) => b.score - a.score);
+    const all = data.players.map((p) => ({
+      ...p,
+      curTier: p.score !== null ? tierOf(p.score) : null,
+      histTier: tierOf(p.hist)
+    }));
+
+    const cur = all.filter((p) => p.score !== null).sort((a, b) => b.score - a.score);
     let r = 1;
-    cur.forEach((p, i) => {                        // ties share a rank (1, 2, 2, 4 ...)
+    cur.forEach((p, i) => {
       if (i > 0 && p.score !== cur[i - 1].score) r = i + 1;
       p.rank = r;
     });
+
+    const hist = all.slice().sort((a, b) => b.hist - a.hist);
+    let hr = 1;
+    hist.forEach((p, i) => {
+      if (i > 0 && p.hist !== hist[i - 1].hist) hr = i + 1;
+      p.histRank = hr;
+    });
+
     lists.current = cur;
-    lists.historical = players.slice().sort((a, b) => b.hist - a.hist);
+    lists.historical = hist;
   }
 
-  // ------------------------------------------------------------------ rendering
+  function openPlayer(p) {
+    $("modalName").textContent = p.name;
+    const body = $("modalBody");
+    body.replaceChildren();
+
+    const stats = document.createElement("div");
+    stats.className = "stats";
+
+    const addStat = (label, valText, tierObj) => {
+      const box = document.createElement("div");
+      box.className = "stat";
+      const l = document.createElement("div");
+      l.className = "lbl";
+      l.textContent = label;
+      const v = document.createElement("div");
+      v.className = "val";
+      if (tierObj) {
+        const g = gem(tierObj.color, tierObj.name === "Obsidian");
+        g.style.width = g.style.height = "18px";
+        v.append(g);
+      }
+      v.append(document.createTextNode(valText));
+      box.append(l, v);
+      stats.append(box);
+    };
+
+    addStat("Current", p.score !== null ? fmt(p.score) + " (#" + p.rank + ")" : "Unranked", p.curTier);
+    addStat("Historical", fmt(p.hist) + " (#" + p.histRank + ")", p.histTier);
+    addStat("Total Clears", p.clears + " (" + (p.active_clears || 0) + " Top 150)", null);
+    body.append(stats);
+
+    const heading = document.createElement("div");
+    heading.style.fontSize = "12.5px";
+    heading.style.color = "var(--muted)";
+    heading.style.fontWeight = "600";
+    heading.textContent = "COMPLETED LEVELS (" + (p.levels ? p.levels.length : p.clears) + ")";
+    body.append(heading);
+
+    const ul = document.createElement("ul");
+    ul.className = "lvl-list";
+    (p.levels || []).forEach(([pos, name]) => {
+      const li = document.createElement("li");
+      const left = document.createElement("span");
+      const strong = document.createElement("strong");
+      strong.textContent = "#" + pos + " ";
+      left.append(strong, document.createTextNode(name));
+      const right = document.createElement("span");
+      right.className = "badge";
+      right.textContent = pos <= 75 ? "Main" : pos <= 150 ? "Extended" : "Legacy";
+      li.append(left, right);
+      ul.append(li);
+    });
+    body.append(ul);
+    $("modalBg").hidden = false;
+  }
+
   function td(cls, text) {
     const c = document.createElement("td");
     if (cls) c.className = cls;
@@ -171,7 +265,7 @@
   function renderHead() {
     const cols = sub === "current"
       ? [["Rank", "rank"], ["Player", ""], ["Hardest", ""], ["Level #", "num lvlpos"], ["Points", "num"], ["Tier", ""]]
-      : [["Player", ""], ["Hardest", ""], ["Level #", "num lvlpos"], ["Historical score", "num"], ["Tier", ""]];
+      : [["Rank", "rank"], ["Player", ""], ["Hardest", ""], ["Level #", "num lvlpos"], ["Historical", "num"], ["Tier", ""]];
     const head = $("head");
     head.replaceChildren(...cols.map(([t, c]) => {
       const th = document.createElement("th");
@@ -180,12 +274,15 @@
       return th;
     }));
   }
-
   function render() {
     renderHead();
     const all = lists[sub] || [];
     const q = query.trim().toLowerCase();
-    const rows = q ? all.filter((p) => p.name.toLowerCase().includes(q)) : all;
+    const rows = q ? all.filter((p) => {
+      const hObj = sub === "current" ? p.hardest : (p.hist_hardest || p.hardest);
+      return p.name.toLowerCase().includes(q) || hObj.name.toLowerCase().includes(q);
+    }) : all;
+
     const pages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
     if (page > pages) page = pages;
     const start = (page - 1) * PAGE_SIZE;
@@ -194,18 +291,23 @@
     const body = $("rows");
     body.replaceChildren(...slice.map((p) => {
       const tr = document.createElement("tr");
+      tr.addEventListener("click", () => openPlayer(p));
+      const tObj = sub === "current" ? p.curTier : p.histTier;
+      const hObj = sub === "current" ? p.hardest : (p.hist_hardest || p.hardest);
+
       const tierCell = document.createElement("td");
       const wrap = document.createElement("span");
       wrap.className = "tier";
-      wrap.title = p.tier.name + " " + p.tier.sub;
-      wrap.append(gem(p.tier.color, p.tier.name === "Obsidian"), document.createTextNode(p.tier.sub));
+      wrap.title = tObj.name + " " + tObj.sub;
+      wrap.append(gem(tObj.color, tObj.name === "Obsidian"), document.createTextNode(tObj.sub));
       tierCell.append(wrap);
+
       if (sub === "current") {
-        tr.append(td("rank", "#" + p.rank), td("player", p.name), td("lvl", p.hardest.name),
-                  td("num pos", "#" + p.hardest.position), td("num score", fmt(p.score)), tierCell);
+        tr.append(td("rank", "#" + p.rank), td("player", p.name), td("lvl", hObj.name),
+                  td("num pos", "#" + hObj.position), td("num score", fmt(p.score)), tierCell);
       } else {
-        tr.append(td("player", p.name), td("lvl", p.hardest.name), td("num pos", "#" + p.hardest.position),
-                  td("num score", fmt(p.hist)), tierCell);
+        tr.append(td("rank", "#" + p.histRank), td("player", p.name), td("lvl", hObj.name),
+                  td("num pos", "#" + hObj.position), td("num score", fmt(p.hist)), tierCell);
       }
       return tr;
     }));
@@ -220,8 +322,8 @@
       ? "Showing " + (start + 1) + "–" + (start + slice.length) + " of " + rows.length.toLocaleString() + " players"
       : "";
     $("note").textContent = sub === "historical"
-      ? "Historical score is adjusted for inflation: players with no new clears keep exactly the same score. Tier is based on the current score."
-      : "Points are relative to everyone on the list, so they can move when other players clear levels.";
+      ? "Historical score includes all Main, Extended, and Legacy List records and is adjusted for inflation. Click any player for their full record list."
+      : "Current points are based strictly on the active Top 150 (Main + Extended List). Click any player for their full record list.";
   }
 
   function renderPager(pages) {
@@ -252,10 +354,10 @@
     if (!data) { s.textContent = lastOk ? "" : "Waiting for scores…"; return; }
     const mins = Math.max(0, Math.round((Date.now() - new Date(data.updated).getTime()) / 60000));
     const age = mins < 1 ? "just now" : mins < 60 ? mins + " min ago" : Math.round(mins / 60) + " h ago";
-    s.textContent = "Updated " + age + " · " + data.player_count.toLocaleString() + " players";
+    const total = sub === "current" ? (data.active_player_count || lists.current.length) : data.player_count;
+    s.textContent = "Updated " + age + " · " + total.toLocaleString() + " players";
   }
 
-  // ------------------------------------------------------------------ loading
   async function load() {
     try {
       const res = await fetch(DATA_URL + "?t=" + Date.now(), { cache: "no-store" });
@@ -273,15 +375,17 @@
     renderStatus();
   }
 
-  // ------------------------------------------------------------------ events
   document.querySelectorAll(".sub").forEach((b) => b.addEventListener("click", () => {
     sub = b.dataset.sub; page = 1;
     document.querySelectorAll(".sub").forEach((x) => {
       x.classList.toggle("active", x === b); x.setAttribute("aria-selected", x === b ? "true" : "false");
     });
     render();
+    renderStatus();
   }));
   $("q").addEventListener("input", (e) => { query = e.target.value; page = 1; render(); });
+  $("closeModal").addEventListener("click", () => { $("modalBg").hidden = true; });
+  $("modalBg").addEventListener("click", (e) => { if (e.target === $("modalBg")) $("modalBg").hidden = true; });
 
   const legend = $("legend");
   TIERS.forEach((t) => {
