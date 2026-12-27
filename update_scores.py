@@ -242,18 +242,28 @@ def main():
     pids = [p for p, k in zip(pids, keep) if k]
     M = M[keep]
 
-    # 1. Historical scores: computed on the FULL matrix (Main + Extended + Legacy)
-    hist_raw = score_players(M)
-    hashes = [set_hash(players[p]["levels"].values()) for p in pids]
-    today = AS_OF or datetime.now(timezone.utc).date().isoformat()
-    hist, info, new_state = historical_scores(pids, hashes, hist_raw, today)
+    # 1. Natural pairwise scores across the full list (Main + Extended + Legacy)
+    full_scores = score_players(M)
 
-    # 2. Current scores: computed strictly on TOP 150 (Main + Extended)
+    # 2. Natural pairwise scores strictly on Top 150 (Current)
     M_cur = M[:, :ACTIVE_TOP]
     has_cur = M_cur.sum(1) > 0
     cur_pids = [p for p, k in zip(pids, has_cur) if k]
-    cur_scores_arr = score_players(M_cur[has_cur]) if cur_pids else np.array([])
-    cur_map = dict(zip(cur_pids, map(float, cur_scores_arr)))
+    cur_scores = score_players(M_cur[has_cur]) if cur_pids else np.array([])
+    cur_map = dict(zip(cur_pids, map(float, cur_scores)))
+
+    # 3. Smoothly map Current scores onto the full-pool scale so active order matches Current
+    #    while keeping every Legacy player at their natural full-pool score (no artificial caps)
+    combined_raw = full_scores.copy()
+    if len(cur_pids) > 1:
+        act_idx = np.where(has_cur)[0]
+        c_sorted = np.sort(cur_scores)
+        f_sorted = np.sort(full_scores[act_idx])
+        combined_raw[act_idx] = np.interp(cur_scores, c_sorted, f_sorted)
+
+    hashes = [set_hash(players[p]["levels"].values()) for p in pids]
+    today = AS_OF or datetime.now(timezone.utc).date().isoformat()
+    hist, info, new_state = historical_scores(pids, hashes, combined_raw, today)
 
     rows = []
     for i, p in enumerate(pids):
@@ -299,3 +309,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
