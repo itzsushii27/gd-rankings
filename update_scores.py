@@ -130,7 +130,7 @@ def score_players(M):
     tot = X.sum(1)
     shared_w = X @ M.T
     shared_n = M @ M.T
-    C = np.hstack([np.zeros((N, 1)), np.cumsum(M, axis=1)])
+    C = np.hstack([np.zeros((N, 1)), np.cumsum(X, axis=1)])
     x_harder = C[:, h]
     ui = nn[:, None] - shared_n
     uk = nn[None, :] - shared_n
@@ -141,7 +141,15 @@ def score_players(M):
         pct = np.where(m > 1e-9, (a - b) / m, 0.0)
     x_extra = np.maximum(ui, uk)
     shared = pct * (1 + x_extra) / (2 + x_extra)
+
+    # Hardest-level bias: beating the harder top demon adds a direct edge even on shared pools
     hi, hk = h[:, None], h[None, :]
+    w_hi, w_hk = W[hi], W[hk]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        h_edge = np.where(hi < hk, (w_hi - w_hk) / np.maximum(w_hi, 1e-12),
+                 np.where(hi > hk, -(w_hk - w_hi) / np.maximum(w_hk, 1e-12), 0.0))
+    shared = np.clip(0.75 * shared + 0.25 * h_edge, -1.0, 1.0)
+
     nov = NO_OVERLAP_FACTOR * np.where(hi < hk, x_harder / (1 + x_harder),
                                        np.where(hi > hk, -(x_harder.T / (1 + x_harder.T)), 0.0))
     lam = np.clip(np.maximum(shared_w / tot[:, None], shared_w / tot[None, :]), 0, 1)
@@ -233,18 +241,43 @@ def main():
     keep = M.sum(1) > 0
     pids = [p for p, k in zip(pids, keep) if k]
     M = M[keep]
-    scores = score_players(M)
+
+    # 1. Historical scores: computed on the FULL matrix (Main + Extended + Legacy)
+    hist_raw = score_players(M)
     hashes = [set_hash(players[p]["levels"].values()) for p in pids]
     today = AS_OF or datetime.now(timezone.utc).date().isoformat()
-    hist, info, new_state = historical_scores(pids, hashes, scores, today)
+    hist, info, new_state = historical_scores(pids, hashes, hist_raw, today)
+
+    # 2. Current scores: computed strictly on TOP 150 (Main + Extended)
+    M_cur = M[:, :ACTIVE_TOP]
+    has_cur = M_cur.sum(1) > 0
+    cur_pids = [p for p, k in zip(pids, has_cur) if k]
+    cur_scores_arr = score_players(M_cur[has_cur]) if cur_pids else np.array([])
+    cur_map = dict(zip(cur_pids, map(float, cur_scores_arr)))
 
     rows = []
     for i, p in enumerate(pids):
-        h = int(M[i].argmax()) + 1
-        rows.append({"id": p, "name": players[p]["name"], "score": round(float(scores[i]), 2),
-                     "hist": round(float(hist[p]), 2), "clears": int(M[i].sum()),
-                     "hardest": {"position": h, "name": levels.get(h, {}).get("name", "?")}})
-    rows.sort(key=lambda r: -r["score"])
+        h_all = int(M[i].argmax()) + 1
+        sorted_pos = sorted(pos for pos in players[p]["levels"] if 1 <= pos <= K)
+        lvl_list = [[pos, levels.get(pos, {}).get("name", "?")] for pos in sorted_pos]
+        c_score = round(cur_map[p], 2) if p in cur_map else None
+        if p in cur_map:
+            h_cur = int(M_cur[i].argmax()) + 1
+            cur_hardest = {"position": h_cur, "name": levels.get(h_cur, {}).get("name", "?")}
+        else:
+            cur_hardest = {"position": h_all, "name": levels.get(h_all, {}).get("name", "?")}
+        rows.append({
+            "id": p,
+            "name": players[p]["name"],
+            "score": c_score,
+            "hist": round(float(hist[p]), 2),
+            "clears": len(sorted_pos),
+            "active_clears": int(M_cur[i].sum()),
+            "hardest": cur_hardest,
+            "hist_hardest": {"position": h_all, "name": levels.get(h_all, {}).get("name", "?")},
+            "levels": lvl_list
+        })
+    rows.sort(key=lambda r: (-(r["score"] if r["score"] is not None else -1), -r["hist"]))
 
     if os.path.exists(SCORES_PATH):
         with open(SCORES_PATH, encoding="utf-8") as f:
@@ -254,14 +287,15 @@ def main():
             return
 
     out = {"updated": datetime.now(timezone.utc).isoformat(timespec="seconds"), "source": SOURCE,
-           "levels": K, "player_count": len(rows), "historical": info, "players": rows}
+           "levels": K, "player_count": len(rows), "active_player_count": len(cur_pids),
+           "historical": info, "players": rows}
     os.makedirs(OUT_DIR, exist_ok=True)
     for path, obj in ((SCORES_PATH, out),) + (((STATE_PATH, new_state),) if new_state else ()):
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(obj, f, ensure_ascii=False)
         os.replace(tmp, path)
-    print("wrote %s: %d players, %d levels, historical %s" % (SCORES_PATH, len(rows), K, info))
+    print("wrote %s: %d total (%d active), %d levels" % (SCORES_PATH, len(rows), len(cur_pids), K))
 
 if __name__ == "__main__":
     main()
