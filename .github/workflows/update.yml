@@ -20,6 +20,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Restore AREDL activity cache
+        uses: actions/cache/restore@v4
+        with:
+          path: aredl_cache.json
+          key: aredl-activity-${{ github.run_id }}
+          restore-keys: |
+            aredl-activity-
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -29,7 +37,14 @@ jobs:
         run: pip install requests numpy
 
       - name: Run update_scores.py
-        run: python update_scores.py
+        run: python -u update_scores.py
+
+      - name: Save AREDL activity cache
+        if: always() && hashFiles('aredl_cache.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: aredl_cache.json
+          key: aredl-activity-${{ github.run_id }}
 
       - name: Commit updated JSON files
         run: |
