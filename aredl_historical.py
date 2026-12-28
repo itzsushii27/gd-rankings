@@ -135,7 +135,7 @@ def _normalized_username(value: str) -> str:
 
 def build_historical_dataset(pointercrate_players: dict, pointercrate_levels: dict):
     """Return expanded players/levels without mutating Pointercrate inputs."""
-    print("Fetching current AREDL level placements...")
+    print("Fetching current AREDL level placements...", flush=True)
     aredl_levels = _request_json(f"{API}/levels", params={
         "exclude_legacy": "false",
         "exclude_pending": "true",
@@ -158,6 +158,21 @@ def build_historical_dataset(pointercrate_players: dict, pointercrate_levels: di
     cache = _load_cache()
     cache["levels"] = cache.get("levels", {})
 
+    now = time.time()
+    cached_count = sum(
+        1
+        for saved in cache["levels"].values()
+        if isinstance(saved, dict)
+        and now - float(saved.get("fetched_at", 0)) < CACHE_DAYS * 86400
+        and isinstance(saved.get("records"), list)
+    )
+    cached_count = min(cached_count, len(ranked_levels))
+    print(
+        f"AREDL cache: {cached_count}/{len(ranked_levels)} levels already cached; "
+        f"fetching up to {len(ranked_levels) - cached_count} levels.",
+        flush=True,
+    )
+
     # AREDL uses UUIDs internally; its positions are refreshed above every run.
     activity_by_level = {}
     aredl_user_names = defaultdict(set)
@@ -166,8 +181,11 @@ def build_historical_dataset(pointercrate_players: dict, pointercrate_levels: di
         activity_by_level[str(level["id"])] = activity
         for user in activity["records"] + activity["verifications"]:
             aredl_user_names[_normalized_username(user["username"])].add(user["id"])
-        if index % 100 == 0:
-            print(f"AREDL activity loaded: {index}/{len(ranked_levels)} levels")
+        if index % 25 == 0 or index == len(ranked_levels):
+            print(
+                f"AREDL activity loaded: {index}/{len(ranked_levels)} levels",
+                flush=True,
+            )
 
     # Only a unique exact username match on both sides may merge accounts.
     pointercrate_names = defaultdict(list)
@@ -255,6 +273,7 @@ def build_historical_dataset(pointercrate_players: dict, pointercrate_levels: di
     }
     print(
         f"Historical expansion: {len(expanded_players)} players, "
-        f"{len(historical_levels)} levels ({len(ranked_levels)} AREDL + {len(fallback)} Pointercrate-only)"
+        f"{len(historical_levels)} levels ({len(ranked_levels)} AREDL + {len(fallback)} Pointercrate-only)",
+        flush=True,
     )
     return expanded_players, historical_levels
