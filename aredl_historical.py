@@ -9,6 +9,14 @@ Level priority:
 
 Overlapping levels are merged by Geometry Dash level ID.
 Player clears are deduplicated per level.
+
+Cross-platform account matching:
+- 80% smaller-account clear coverage
+- 20% username similarity
+- Minimum combined match score: 85%
+- Maximum historical skill gap: 20 points
+- Only mutual best matches are merged
+- Strongest candidates are processed first
 """
 
 from __future__ import annotations
@@ -34,6 +42,12 @@ CACHE_SECONDS = CACHE_DAYS * 86400
 REQUEST_DELAY = float(os.environ.get("AREDL_REQUEST_DELAY", "0.15"))
 
 HEADERS = {"User-Agent": "gd-rankings-historical/2.0"}
+
+# Account matching settings.
+CLEAR_WEIGHT = 0.80
+USERNAME_WEIGHT = 0.20
+MINIMUM_MATCH_SCORE = 85.0
+MAXIMUM_SKILL_GAP = 20.0
 
 
 # ---------------------------------------------------------------------------
@@ -159,7 +173,7 @@ def cache_is_fresh(entry):
 
 
 # ---------------------------------------------------------------------------
-# Username normalization
+# Username normalization and similarity
 # ---------------------------------------------------------------------------
 
 def normalized_username(value):
@@ -167,6 +181,81 @@ def normalized_username(value):
     value = re.sub(r"\[[^\]]*\]", "", str(value))
     value = re.sub(r"\s+", " ", value).strip()
     return value.casefold()
+
+
+def username_variants(value):
+    """Generate username variants for comparison."""
+    raw = str(value).casefold()
+
+    clean = re.sub(r"\[[^\]]*\]|\([^)]*\)", "", raw)
+    clean = re.sub(r"[^a-z0-9]", "", clean)
+
+    leet = clean.translate(str.maketrans({
+        "0": "o",
+        "1": "i",
+        "3": "e",
+        "4": "a",
+        "5": "s",
+        "7": "t",
+        "8": "b",
+    }))
+
+    trailing_numbers_removed = re.sub(r"\d+$", "", leet)
+
+    return {
+        variant
+        for variant in (
+            raw,
+            clean,
+            leet,
+            trailing_numbers_removed,
+        )
+        if variant
+    }
+
+
+def username_similarity(a, b):
+    """Return Levenshtein similarity as a percentage."""
+    a = str(a).casefold()
+    b = str(b).casefold()
+
+    if not a or not b:
+        return 0.0
+
+    previous = list(range(len(b) + 1))
+
+    for i, ca in enumerate(a, 1):
+        current = [i]
+
+        for j, cb in enumerate(b, 1):
+            current.append(min(
+                current[-1] + 1,
+                previous[j] + 1,
+                previous[j - 1] + (ca != cb),
+            ))
+
+        previous = current
+
+    distance = previous[-1]
+
+    return 100.0 * (
+        1.0 - distance / max(len(a), len(b))
+    )
+
+
+def best_username_similarity(a, b):
+    """Use the best similarity across the generated variants."""
+    variants_a = username_variants(a)
+    variants_b = username_variants(b)
+
+    if not variants_a or not variants_b:
+        return 0.0
+
+    return max(
+        username_similarity(x, y)
+        for x in variants_a
+        for y in variants_b
+    )
 
 
 def user_data(user):
@@ -189,6 +278,237 @@ def user_data(user):
             or username
         ),
     }
+
+
+# ---------------------------------------------------------------------------
+# Account matching
+# ---------------------------------------------------------------------------
+
+def calculate_account_skill_scores(players, levels):
+    """Score each separate account against one shared temporary pool.
+
+    This uses the same F+E scorer and level mapping as historical_score.py.
+    The temporary state is discarded; it does not freeze the real leaderboard.
+    """
+    from historical_score import _freeze, _match_levels, _scorer
+
+    temporary_state = _freeze(players, levels)
+    position_map = _match_levels(temporary_state, levels)
+    score = _scorer(temporary_state)
+
+    scores = {}
+
+    for player_id, player in players.items():
+        clears = sorted({
+            position_map[int(position)]
+            for position in player["levels"]
+        })
+
+        if clears:
+            scores[player_id] = score(clears)
+
+    return scores
+
+
+def automatically_match_accounts(players, levels):
+    """Find and merge high-confidence AREDL/Pointercrate account pairs.
+
+    A candidate must:
+    - Have at least 85% combined match score.
+    - Have no more than a 20-point historical skill gap.
+    - Be the best candidate for BOTH accounts.
+
+    The combined match score is:
+        0.80 * smaller-account clear coverage
+        + 0.20 * username similarity
+
+    Each account can be used in at most one merge.
+    """
+    pc_ids = {
+        player_id
+        for player_id in players
+        if not str(player_id).startswith("aredl:")
+    }
+
+    aredl_ids = {
+        player_id
+        for player_id in players
+        if str(player_id).startswith("aredl:")
+    }
+
+    if not pc_ids or not aredl_ids:
+        print("No cross-platform accounts available to match.", flush=True)
+        return []
+
+    print("Calculating account skill estimates...", flush=True)
+
+    skill_scores = calculate_account_skill_scores(players, levels)
+
+    clear_sets = {
+        player_id: {
+            int(position)
+            for position in player["levels"]
+        }
+        for player_id, player in players.items()
+    }
+
+    # Index Pointercrate accounts by the levels they have cleared.
+    pc_by_level = defaultdict(set)
+
+    for player_id in pc_ids:
+        for position in clear_sets.get(player_id, set()):
+            pc_by_level[position].add(player_id)
+
+    candidates = []
+
+    print("Comparing cross-platform accounts...", flush=True)
+
+    for aredl_id in aredl_ids:
+        aredl_clears = clear_sets.get(aredl_id, set())
+
+        if not aredl_clears:
+            continue
+
+        possible_pc = set()
+
+        for position in aredl_clears:
+            possible_pc.update(pc_by_level[position])
+
+        for pc_id in possible_pc:
+            pc_clears = clear_sets.get(pc_id, set())
+
+            if not pc_clears:
+                continue
+
+            shared = len(aredl_clears & pc_clears)
+            smaller_count = min(
+                len(aredl_clears),
+                len(pc_clears),
+            )
+
+            coverage = 100.0 * shared / smaller_count
+
+            username_score = best_username_similarity(
+                players[aredl_id]["name"],
+                players[pc_id]["name"],
+            )
+
+            combined_score = (
+                CLEAR_WEIGHT * coverage
+                + USERNAME_WEIGHT * username_score
+            )
+
+            # Apply the combined score threshold.
+            if combined_score < MINIMUM_MATCH_SCORE:
+                continue
+
+            # Both accounts need an independently calculated score.
+            if (
+                aredl_id not in skill_scores
+                or pc_id not in skill_scores
+            ):
+                continue
+
+            skill_gap = abs(
+                skill_scores[aredl_id] - skill_scores[pc_id]
+            )
+
+            if skill_gap > MAXIMUM_SKILL_GAP:
+                continue
+
+            candidates.append({
+                "aredl_id": aredl_id,
+                "pc_id": pc_id,
+                "aredl_name": players[aredl_id]["name"],
+                "pc_name": players[pc_id]["name"],
+                "coverage": coverage,
+                "username": username_score,
+                "score": combined_score,
+                "skill_gap": skill_gap,
+                "strength": max(
+                    skill_scores[aredl_id],
+                    skill_scores[pc_id],
+                ),
+            })
+
+    if not candidates:
+        print("No account pairs passed the matching thresholds.", flush=True)
+        return []
+
+    # Find the single best candidate for each account.
+    best_for_account = {}
+
+    for candidate in candidates:
+        aredl_id = candidate["aredl_id"]
+        pc_id = candidate["pc_id"]
+
+        for account_id in (aredl_id, pc_id):
+            previous = best_for_account.get(account_id)
+
+            if (
+                previous is None
+                or candidate["score"] > previous["score"]
+            ):
+                best_for_account[account_id] = candidate
+
+    # Strongest accounts first; ties go to the higher match score.
+    candidates.sort(
+        key=lambda candidate: (
+            -candidate["strength"],
+            -candidate["score"],
+        )
+    )
+
+    merged = []
+    used_accounts = set()
+
+    for candidate in candidates:
+        aredl_id = candidate["aredl_id"]
+        pc_id = candidate["pc_id"]
+
+        if aredl_id in used_accounts or pc_id in used_accounts:
+            continue
+
+        # Both accounts must independently choose this exact pair.
+        if best_for_account.get(aredl_id) is not candidate:
+            continue
+
+        if best_for_account.get(pc_id) is not candidate:
+            continue
+
+        # Preserve every clear from both accounts.
+        pc_levels = players[pc_id]["levels"]
+        aredl_levels = players[aredl_id]["levels"]
+
+        for position, level_id in aredl_levels.items():
+            pc_levels.setdefault(position, level_id)
+
+        used_accounts.add(aredl_id)
+        used_accounts.add(pc_id)
+
+        merged.append(candidate)
+
+    # Remove the now-merged AREDL identities.
+    for candidate in merged:
+        del players[candidate["aredl_id"]]
+
+    print(
+        f"Automatically merged {len(merged)} account pairs.",
+        flush=True,
+    )
+
+    for candidate in merged:
+        print(
+            f"  {candidate['pc_name']} <-> "
+            f"{candidate['aredl_name']} | "
+            f"coverage {candidate['coverage']:.2f}% | "
+            f"username {candidate['username']:.2f}% | "
+            f"combined {candidate['score']:.2f}% | "
+            f"skill gap {candidate['skill_gap']:.2f}",
+            flush=True,
+        )
+
+    return merged
 
 
 # ---------------------------------------------------------------------------
@@ -593,60 +913,7 @@ def build_historical_dataset(pointercrate_players, pointercrate_levels):
             )
 
     # -----------------------------------------------------------------------
-    # Account matching
-    # -----------------------------------------------------------------------
-
-    all_pc_players = {}
-
-    for source in (pointercrate_players, ratedplus_players):
-        for player_id, player in source.items():
-            player_id = str(player_id)
-
-            existing = all_pc_players.setdefault(
-                player_id,
-                {
-                    "name": player.get("name", ""),
-                    "levels": {},
-                },
-            )
-
-            if not existing["name"] and player.get("name"):
-                existing["name"] = player["name"]
-
-    pc_names = defaultdict(set)
-
-    for player_id, player in all_pc_players.items():
-        name = player.get("name", "")
-        normalized = normalized_username(name)
-
-        if normalized:
-            pc_names[normalized].add(player_id)
-
-    aredl_names = defaultdict(set)
-
-    for activity in aredl_activity.values():
-        for user in activity["records"] + activity["verifications"]:
-            normalized = normalized_username(user["global_name"])
-
-            if normalized:
-                aredl_names[normalized].add(str(user["id"]))
-
-    aredl_to_pc = {}
-
-    for normalized, aredl_ids in aredl_names.items():
-        pc_ids = pc_names.get(normalized, set())
-
-        # Ambiguous matches are deliberately not merged.
-        if len(aredl_ids) == 1 and len(pc_ids) == 1:
-            aredl_to_pc[next(iter(aredl_ids))] = next(iter(pc_ids))
-
-    print(
-        f"Matched {len(aredl_to_pc)} AREDL accounts to Pointercrate accounts.",
-        flush=True,
-    )
-
-    # -----------------------------------------------------------------------
-    # Build unified level order
+    # Build the unified level order
     # -----------------------------------------------------------------------
 
     historical_levels = {}
@@ -740,10 +1007,12 @@ def build_historical_dataset(pointercrate_players, pointercrate_levels):
     for level in aredl_levels:
         position = int(level["position"])
         historical_levels[aredl_position_map[position]].setdefault(
-            "aredl_pos", position)
+            "aredl_pos",
+            position,
+        )
 
     # -----------------------------------------------------------------------
-    # Combine all player clears
+    # Combine all player clears, keeping source accounts separate
     # -----------------------------------------------------------------------
 
     expanded_players = {
@@ -751,7 +1020,16 @@ def build_historical_dataset(pointercrate_players, pointercrate_levels):
             "name": player.get("name") or "Unknown player",
             "levels": {},
         }
-        for player_id, player in all_pc_players.items()
+        for player_id, player in {
+            **{
+                str(player_id): player
+                for player_id, player in pointercrate_players.items()
+            },
+            **{
+                str(player_id): player
+                for player_id, player in ratedplus_players.items()
+            },
+        }.items()
     }
 
     # Rated+ clears.
@@ -786,11 +1064,7 @@ def build_historical_dataset(pointercrate_players, pointercrate_levels):
 
         for user in activity["records"] + activity["verifications"]:
             aredl_id = str(user["id"])
-
-            player_id = aredl_to_pc.get(
-                aredl_id,
-                f"aredl:{aredl_id}",
-            )
+            player_id = f"aredl:{aredl_id}"
 
             if player_id not in expanded_players:
                 expanded_players[player_id] = {
@@ -798,17 +1072,26 @@ def build_historical_dataset(pointercrate_players, pointercrate_levels):
                     "levels": {},
                 }
 
-            # One clear per player per unified level.
+            # One clear per account per unified level.
             expanded_players[player_id]["levels"].setdefault(
                 historical_position,
                 f"aredl:{level['id']}",
             )
+
+    # -----------------------------------------------------------------------
+    # Automatically match accounts using their complete clear portfolios
+    # -----------------------------------------------------------------------
 
     expanded_players = {
         player_id: player
         for player_id, player in expanded_players.items()
         if player["levels"]
     }
+
+    automatically_match_accounts(
+        expanded_players,
+        historical_levels,
+    )
 
     print(
         f"Historical leaderboard: {len(expanded_players)} players, "
