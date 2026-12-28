@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """Add AREDL completions to the historical leaderboard dataset.
 
@@ -8,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from collections import defaultdict
 from copy import deepcopy
@@ -129,7 +131,8 @@ def _get_activity(level: dict, cache: dict) -> dict:
 
 
 def _normalized_username(value: str) -> str:
-    # Case-insensitive exact match only. Do not trim, remove punctuation, or alias.
+    """Normalize names for matching, ignoring one leading bracketed clan tag."""
+    value = re.sub(r"^\[[^\]]+\]\s*", "", value, count=1)
     return value.casefold()
 
 
@@ -187,7 +190,7 @@ def build_historical_dataset(pointercrate_players: dict, pointercrate_levels: di
                 flush=True,
             )
 
-    # Only a unique exact username match on both sides may merge accounts.
+    # Only a unique normalized username match on both sides may merge accounts.
     pointercrate_names = defaultdict(list)
     for player_id, player in pointercrate_players.items():
         name = player.get("name")
@@ -199,6 +202,12 @@ def build_historical_dataset(pointercrate_players: dict, pointercrate_levels: di
         pc_ids = pointercrate_names.get(normalized, [])
         if len(aredl_ids) == 1 and len(pc_ids) == 1:
             aredl_to_pointercrate[next(iter(aredl_ids))] = pc_ids[0]
+
+    print(
+        f"Account matching: {len(aredl_to_pointercrate)} unique AREDL accounts "
+        "matched to Pointercrate accounts.",
+        flush=True,
+    )
 
     expanded_players = {
         str(player_id): {"name": player["name"], "levels": {}}
