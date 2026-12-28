@@ -20,7 +20,7 @@ NO_OVERLAP_FACTOR = 0.9
 SCORE_BLOCK_SIZE = int(os.environ.get("SCORE_BLOCK_SIZE", "256"))
 SNAPSHOT_EVERY_DAYS = int(os.environ.get("SNAPSHOT_EVERY_DAYS", "90"))
 MIN_FIT_PLAYERS = 15
-HISTORICAL_SCORING_VERSION = 2
+HISTORICAL_SCORING_VERSION = 3
 LEGACY_CACHE_DAYS = 7
 HEADERS = {"User-Agent": "demonlist-leaderboard"}
 STATE_PATH = os.path.join(OUT_DIR, "state.json")
@@ -280,7 +280,7 @@ def score_players(M):
 
 
 def score_historical_players(M):
-    """Score historical players using exclusive clears and rank^-1.5 weights.
+    """Score historical players using exclusive clears and (rank + 10)^-1.5 weights.
 
     Shared clears are excluded from both players' totals, except each
     player's own hardest clear, which is retained even if shared.
@@ -291,7 +291,7 @@ def score_historical_players(M):
 
     block_size = max(1, SCORE_BLOCK_SIZE)
     ranks = np.arange(1, K + 1, dtype=float)
-    weights = 1.0 / np.power(ranks, 1.5)
+    weights = 1.0 / np.power(ranks + 10.0, 1.5)
 
     X = M * weights
     total_weight = X.sum(1)
@@ -547,7 +547,7 @@ def main():
     if not len(pids):
         sys.exit("no historical clears - not overwriting scores.json")
 
-    # New historical formula: exclusive clears with rank^-1.5 weighting.
+    # New historical formula: exclusive clears with (rank + 10)^-1.5 weighting.
     full_scores = score_historical_players(M)
 
     # Map expanded historical scores onto the unchanged Pointercrate current order.
