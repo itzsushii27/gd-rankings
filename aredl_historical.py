@@ -626,7 +626,7 @@ def build_historical_dataset(pointercrate_players, pointercrate_levels):
 
     for activity in aredl_activity.values():
         for user in activity["records"] + activity["verifications"]:
-            normalized = normalized_username(user["username"])
+            normalized = normalized_username(user["global_name"])
 
             if normalized:
                 aredl_names[normalized].add(str(user["id"]))
