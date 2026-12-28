@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """Leaderboard updater with Pointercrate current scoring and expanded AREDL history."""
 import hashlib
@@ -20,6 +21,7 @@ NO_OVERLAP_FACTOR = 0.9
 SCORE_BLOCK_SIZE = int(os.environ.get("SCORE_BLOCK_SIZE", "256"))
 SNAPSHOT_EVERY_DAYS = int(os.environ.get("SNAPSHOT_EVERY_DAYS", "90"))
 MIN_FIT_PLAYERS = 15
+HISTORICAL_SCORING_VERSION = 2
 LEGACY_CACHE_DAYS = 7
 HEADERS = {"User-Agent": "demonlist-leaderboard"}
 STATE_PATH = os.path.join(OUT_DIR, "state.json")
@@ -121,7 +123,7 @@ def load_pointercrate():
 
 
 def score_players(M):
-    """Calculate scores in blocks to avoid allocating full N x N matrices."""
+    """Calculate current Pointercrate scores in blocks."""
     N, K = M.shape
 
     if N == 0:
@@ -142,12 +144,9 @@ def score_players(M):
     )
 
     h = M.argmax(1)
-
-    # Weighted matrix. M itself is stored as uint8 to reduce memory use.
     X = M * W
     tot = X.sum(1)
 
-    # Prefix sums are generated per block rather than for the entire dataset.
     def make_prefix(X_block):
         return np.concatenate(
             [
@@ -157,10 +156,7 @@ def score_players(M):
             axis=1,
         )
 
-    # Each pair's margin is antisymmetric, so only the upper triangle
-    # of block pairs needs to be calculated.
     margin_sum = np.zeros(N, dtype=float)
-
     total_blocks = (N + block_size - 1) // block_size
 
     print(
@@ -194,7 +190,6 @@ def score_players(M):
 
             prefix_j = prefix_i if bi == bj else make_prefix(Xj)
 
-            # Weighted shared clears and unweighted shared-clear counts.
             Mj_float = Mj.astype(float)
             shared_w = Xi @ Mj_float.T
 
@@ -216,7 +211,6 @@ def score_players(M):
 
             shared = pct * (1 + x_extra) / (2 + x_extra)
 
-            # Hardest-level edge component.
             hi_grid = hi[:, None]
             hj_grid = hj[None, :]
 
@@ -240,7 +234,6 @@ def score_players(M):
                 1.0,
             )
 
-            # Novelty component.
             x_harder_ij = prefix_i[:, hj]
 
             if bi == bj:
@@ -270,7 +263,6 @@ def score_players(M):
             margin = (1 - lam) * nov + lam * shared
 
             if bi == bj:
-                # Ignore the diagonal and retain only one copy of each pair.
                 upper = np.triu(margin, k=1)
                 margin_sum[i0:i1] += (
                     upper.sum(axis=1) - upper.sum(axis=0)
@@ -281,6 +273,94 @@ def score_players(M):
 
         print(
             "Scoring progress: %d/%d blocks"
+            % (bi + 1, total_blocks),
+            flush=True,
+        )
+
+    return 100 + 100 * margin_sum / max(N - 1, 1)
+
+
+def score_historical_players(M):
+    """Score historical players using exclusive clears and rank^-1.5 weights.
+
+    Shared clears are excluded from both players' totals, except each
+    player's own hardest clear, which is retained even if shared.
+    """
+    N, K = M.shape
+    if N == 0:
+        return np.array([], dtype=float)
+
+    block_size = max(1, SCORE_BLOCK_SIZE)
+    ranks = np.arange(1, K + 1, dtype=float)
+    weights = 1.0 / np.power(ranks, 1.5)
+
+    X = M * weights
+    total_weight = X.sum(1)
+    hardest = M.argmax(1)
+
+    margin_sum = np.zeros(N, dtype=float)
+    total_blocks = (N + block_size - 1) // block_size
+
+    print(
+        "Historical scoring %d players in %d blocks (block size %d)..."
+        % (N, total_blocks, block_size),
+        flush=True,
+    )
+
+    for bi in range(total_blocks):
+        i0 = bi * block_size
+        i1 = min(i0 + block_size, N)
+
+        Mi = M[i0:i1]
+        Xi = X[i0:i1]
+        hi = hardest[i0:i1]
+        total_i = total_weight[i0:i1]
+
+        for bj in range(bi, total_blocks):
+            j0 = bj * block_size
+            j1 = min(j0 + block_size, N)
+
+            Mj = M[j0:j1]
+            hj = hardest[j0:j1]
+            total_j = total_weight[j0:j1]
+
+            shared_weight = Xi @ Mj.astype(float).T
+
+            # Retain each player's hardest clear even if shared.
+            hardest_i_shared = Mj[:, hi].T.astype(float)
+            hardest_j_shared = Mi[:, hj].astype(float)
+
+            score_i = (
+                total_i[:, None]
+                - shared_weight
+                + hardest_i_shared * weights[hi][:, None]
+            )
+            score_j = (
+                total_j[None, :]
+                - shared_weight
+                + hardest_j_shared * weights[hj][None, :]
+            )
+
+            denominator = score_i + score_j
+            with np.errstate(divide="ignore", invalid="ignore"):
+                margin = np.divide(
+                    score_i - score_j,
+                    denominator,
+                    out=np.zeros_like(denominator, dtype=float),
+                    where=denominator > 1e-15,
+                )
+
+            if bi == bj:
+                upper = np.triu(margin, k=1)
+                margin_sum[i0:i1] += (
+                    upper.sum(axis=1) - upper.sum(axis=0)
+                )
+            else:
+                margin_sum[i0:i1] += margin.sum(axis=1)
+                margin_sum[j0:j1] -= margin.sum(axis=0)
+
+        print(
+            "Historical scoring progress: %d/%d blocks"
             % (bi + 1, total_blocks),
             flush=True,
         )
@@ -325,8 +405,17 @@ def historical_scores(pids, hashes, scores, today):
         with open(STATE_PATH, encoding="utf-8") as f:
             state = json.load(f)
 
+    # Do not mix scores from the previous formula with the new formula.
+    if state is not None and state.get("scoring_version") != HISTORICAL_SCORING_VERSION:
+        print(
+            "Historical scoring formula changed; starting a new historical baseline.",
+            flush=True,
+        )
+        state = None
+
     if state is None:
         new_state = {
+            "scoring_version": HISTORICAL_SCORING_VERSION,
             "baseline": today,
             "snap": {
                 "date": today,
@@ -388,6 +477,7 @@ def historical_scores(pids, hashes, scores, today):
 
     if days >= SNAPSHOT_EVERY_DAYS and len(idx) >= MIN_FIT_PLAYERS:
         new_state = {
+            "scoring_version": HISTORICAL_SCORING_VERSION,
             "baseline": state["baseline"],
             "snap": {
                 "date": today,
@@ -411,8 +501,6 @@ def _matrix(players, levels, max_position=None):
         K = int(max_position)
 
     pids = sorted(players)
-
-    # Binary clear data only needs one byte per entry.
     matrix = np.zeros((len(pids), K), dtype=np.uint8)
 
     for i, player_id in enumerate(pids):
@@ -429,7 +517,7 @@ def _matrix(players, levels, max_position=None):
 
 
 def main():
-    # The Pointercrate-only data is kept intact for the Current leaderboard.
+    # Current Pointercrate scoring remains unchanged.
     current_players, current_levels = load_pointercrate()
 
     if not current_players:
@@ -447,7 +535,7 @@ def main():
     )
     cur_map = dict(zip(current_pids, map(float, cur_scores)))
 
-    # Expand only the historical dataset; AREDL placements are refreshed each run.
+    # Refresh and expand the historical dataset.
     players, levels = build_historical_dataset(
         current_players, current_levels
     )
@@ -460,9 +548,10 @@ def main():
     if not len(pids):
         sys.exit("no historical clears - not overwriting scores.json")
 
-    full_scores = score_players(M)
+    # New historical formula: exclusive clears with rank^-1.5 weighting.
+    full_scores = score_historical_players(M)
 
-    # Map the expanded historical scores onto the unchanged Pointercrate current order.
+    # Map expanded historical scores onto the unchanged Pointercrate current order.
     has_cur = np.array([p in cur_map for p in pids], dtype=bool)
     combined_raw = full_scores.copy()
 
@@ -529,7 +618,7 @@ def main():
             "levels": lvl_list,
         })
 
-    # Keep current ranking primary; historical score remains the tie-breaker as before.
+    # Current ranking remains primary; historical score remains the tie-breaker.
     rows.sort(
         key=lambda row: (
             -(row["score"] if row["score"] is not None else -1),
