@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -458,11 +459,21 @@ details summary { cursor:pointer }
   const PAGE_SIZE = 50;
   const POLL_MS = 60000;
   const DATA_URL = "scores.json";
+  const GDDL_URL = "gddl_scores.json";
+
   const $ = (id) => document.getElementById(id);
   const fmt = (value) => {
     const n = Number(value);
     return Number.isFinite(n) ? n.toFixed(2) : "—";
   };
+
+  function normalizeName(value) {
+    return String(value || "")
+      .replace(/\[[^\]]*\]/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  }
 
   const TIERS = [
     ["Stone", "#8a8f98", [0,43,46]],
@@ -499,6 +510,7 @@ details summary { cursor:pointer }
   const ROMAN = ["I", "II", "III"];
 
   let data = null;
+  let gddlData = null;
   let lists = { current: [], historical: [] };
   let sub = "current";
   let query = "";
@@ -563,9 +575,55 @@ details summary { cursor:pointer }
       player.rank = currentRank;
     });
 
+    // Build a set of names that already have a Historical score.
+    // GDDL is strictly a fallback and never adds points to an existing score.
+    const historicalNames = new Set(
+      all
+        .filter((player) => player.hist != null && Number.isFinite(Number(player.hist)))
+        .map((player) => normalizeName(player.name))
+        .filter(Boolean)
+    );
+
     const historical = all
-      .filter((player) => player.hist != null && Number.isFinite(Number(player.hist)))
-      .sort((a, b) => Number(b.hist) - Number(a.hist));
+      .filter((player) => player.hist != null && Number.isFinite(Number(player.hist)));
+
+    const gddlPlayers = Array.isArray(gddlData?.players) ? gddlData.players : [];
+
+    for (const gddlPlayer of gddlPlayers) {
+      const normalized = normalizeName(gddlPlayer.name);
+
+      if (!normalized) continue;
+
+      // Existing Historical players are never modified by GDDL.
+      if (historicalNames.has(normalized)) continue;
+
+      // Exclude only when BOTH conditions are true.
+      if (gddlPlayer.has_extreme && gddlPlayer.aredl_name_match) continue;
+
+      const score = Number(gddlPlayer.score);
+      if (!Number.isFinite(score)) continue;
+
+      historicalNames.add(normalized);
+
+      historical.push({
+        name: gddlPlayer.name,
+        hist: score,
+        hist_hardest: {
+          name: gddlPlayer.hardest || "Unknown level",
+          position: null
+        },
+        histTier: tierOf(score, HIST_TIERS),
+        curTier: null,
+        score: null,
+        clears: 0,
+        active_clears: 0,
+        levels: [],
+        gddl: true,
+        gddlCompletedLevels: Number(gddlPlayer.completed_levels) || 0
+      });
+    }
+
+    historical.sort((a, b) => Number(b.hist) - Number(a.hist));
 
     let historicalRank = 1;
     historical.forEach((player, index) => {
@@ -659,43 +717,61 @@ details summary { cursor:pointer }
       player.histTier
     );
 
-    addStat(
-      "Total Clears",
-      (player.clears ?? 0) + " (" + (player.active_clears ?? 0) + " Top 150)",
-      null
-    );
+    if (player.gddl) {
+      addStat(
+        "Completed GDDL Levels",
+        String(player.gddlCompletedLevels),
+        null
+      );
 
-    body.append(stats);
+      body.append(stats);
 
-    const levels = Array.isArray(player.levels) ? player.levels : [];
-    const heading = document.createElement("div");
-    heading.style.fontSize = "12.5px";
-    heading.style.color = "var(--muted)";
-    heading.style.fontWeight = "600";
-    heading.textContent = "COMPLETED LEVELS (" + levels.length + ")";
-    body.append(heading);
+      const explanation = document.createElement("p");
+      explanation.className = "note";
+      explanation.textContent =
+        "This Historical score comes from the player's highest completed GDDL level. " +
+        "GDDL is only used when the player has no existing Historical score.";
+      body.append(explanation);
+    } else {
+      addStat(
+        "Total Clears",
+        (player.clears ?? 0) + " (" + (player.active_clears ?? 0) + " Top 150)",
+        null
+      );
 
-    const list = document.createElement("ul");
-    list.className = "lvl-list";
+      body.append(stats);
 
-    levels.forEach((level) => {
-      const [position, name] = level;
-      const item = document.createElement("li");
-      const left = document.createElement("span");
-      const strong = document.createElement("strong");
+      const levels = Array.isArray(player.levels) ? player.levels : [];
+      const heading = document.createElement("div");
+      heading.style.fontSize = "12.5px";
+      heading.style.color = "var(--muted)";
+      heading.style.fontWeight = "600";
+      heading.textContent = "COMPLETED LEVELS (" + levels.length + ")";
+      body.append(heading);
 
-      strong.textContent = "#" + position + " ";
-      left.append(strong, document.createTextNode(name ?? "Unknown level"));
+      const list = document.createElement("ul");
+      list.className = "lvl-list";
 
-      const right = document.createElement("span");
-      right.className = "badge";
-      right.textContent = position <= 75 ? "Main" : position <= 150 ? "Extended" : "Legacy";
+      levels.forEach((level) => {
+        const [position, name] = level;
+        const item = document.createElement("li");
+        const left = document.createElement("span");
+        const strong = document.createElement("strong");
 
-      item.append(left, right);
-      list.append(item);
-    });
+        strong.textContent = "#" + position + " ";
+        left.append(strong, document.createTextNode(name ?? "Unknown level"));
 
-    body.append(list);
+        const right = document.createElement("span");
+        right.className = "badge";
+        right.textContent = position <= 75 ? "Main" : position <= 150 ? "Extended" : "Legacy";
+
+        item.append(left, right);
+        list.append(item);
+      });
+
+      body.append(list);
+    }
+
     $("modalBg").hidden = false;
     $("closeModal").focus();
   }
@@ -771,9 +847,18 @@ details summary { cursor:pointer }
 
     const count = sub === "current"
       ? (data.active_player_count ?? lists.current.length)
-      : (data.player_count ?? lists.historical.length);
+      : lists.historical.length;
 
-    status.textContent = "Updated " + age + " · " + Number(count).toLocaleString() + " players";
+    let statusText = "Updated " + age + " · " + Number(count).toLocaleString() + " players";
+
+    if (sub === "historical" && gddlData) {
+      statusText += " · GDDL scan " +
+        Number(gddlData.scanned_accounts || 0).toLocaleString() +
+        "/" +
+        Number(gddlData.total_accounts || 0).toLocaleString();
+    }
+
+    status.textContent = statusText;
   }
 
   function render() {
@@ -831,7 +916,7 @@ details summary { cursor:pointer }
 
       const rankCell = td("rank", "#" + (rank ?? "—"));
 
-      if (delta != null && Number.isFinite(Number(delta))) {
+      if (!player.gddl && delta != null && Number.isFinite(Number(delta))) {
         const movement = Number(delta);
         const deltaElement = document.createElement("span");
 
@@ -881,7 +966,7 @@ details summary { cursor:pointer }
       : "";
 
     $("note").textContent = sub === "historical"
-      ? "Historical score includes all Main, Extended, and Legacy List records, measured against a fixed baseline, and can exceed 200. Click any player for their full record list."
+      ? "Historical score includes all Main, Extended, and Legacy List records. Players without an existing Historical score may use their highest completed GDDL level rating instead. GDDL scores are never added to existing Historical scores."
       : "Current points are based strictly on the active Top 150 (Main + Extended List). Click any player for their full record list.";
 
     renderStatus();
@@ -899,6 +984,25 @@ details summary { cursor:pointer }
       }
 
       data = nextData;
+
+      // GDDL is optional. If it is unavailable, the regular leaderboard
+      // still loads normally.
+      try {
+        const gddlResponse = await fetch(GDDL_URL + "?t=" + Date.now(), {
+          cache: "no-store"
+        });
+
+        if (gddlResponse.ok) {
+          const nextGddlData = await gddlResponse.json();
+
+          if (nextGddlData && Array.isArray(nextGddlData.players)) {
+            gddlData = nextGddlData;
+          }
+        }
+      } catch (gddlError) {
+        console.warn("GDDL data could not be loaded:", gddlError);
+      }
+
       buildLists();
       render();
     } catch (error) {
