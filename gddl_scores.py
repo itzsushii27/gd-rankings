@@ -8,6 +8,7 @@ import os
 import re
 import time
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import requests
@@ -21,6 +22,10 @@ AREDL_CACHE = OUT_DIR / "aredl_cache.json"
 
 USER_PAGE_SIZE = 25
 RUN_SECONDS = 200
+
+RATE_LIMIT_RETRIES = 5
+RATE_LIMIT_BASE_WAIT = 5
+RATE_LIMIT_MAX_WAIT = 60
 
 HEADERS = {
     "User-Agent": "gd-rankings-gddl/1.0"
@@ -156,29 +161,81 @@ class GDDLClient:
         self.session.headers.update(HEADERS)
 
     def get(self, path, params=None):
-        response = self.session.get(
-            API + path,
-            params=params,
-            timeout=35,
+        for attempt in range(RATE_LIMIT_RETRIES + 1):
+            response = self.session.get(
+                API + path,
+                params=params,
+                timeout=35,
+            )
+
+            if response.status_code == 429:
+                if attempt >= RATE_LIMIT_RETRIES:
+                    retry_after = response.headers.get("Retry-After")
+                    raise RateLimitReached(
+                        f"GDDL kept rate-limiting {path} after "
+                        f"{RATE_LIMIT_RETRIES} retries "
+                        f"(Retry-After={retry_after!r})."
+                    )
+
+                retry_after = response.headers.get("Retry-After")
+                wait = None
+
+                if retry_after:
+                    try:
+                        wait = max(1, float(retry_after))
+                    except ValueError:
+                        try:
+                            retry_time = parsedate_to_datetime(
+                                retry_after
+                            )
+                            wait = max(
+                                1,
+                                (
+                                    retry_time
+                                    - datetime.now(timezone.utc)
+                                ).total_seconds()
+                            )
+                        except (
+                            TypeError,
+                            ValueError,
+                            OverflowError
+                        ):
+                            wait = None
+
+                if wait is None:
+                    wait = min(
+                        RATE_LIMIT_BASE_WAIT * (2 ** attempt),
+                        RATE_LIMIT_MAX_WAIT,
+                    )
+
+                print(
+                    f"GDDL HTTP 429 on {path}; "
+                    f"waiting {wait:.1f}s before retry "
+                    f"{attempt + 1}/{RATE_LIMIT_RETRIES}.",
+                    flush=True,
+                )
+
+                time.sleep(wait)
+                continue
+
+            if not response.ok:
+                raise RuntimeError(
+                    f"GDDL API error {response.status_code} on {path}: "
+                    f"{response.text[:1000]}"
+                )
+
+            payload = response.json()
+
+            if not isinstance(payload, dict):
+                raise RuntimeError(
+                    "Unexpected GDDL response from " + path
+                )
+
+            return payload
+
+        raise RateLimitReached(
+            f"GDDL rate limit exhausted on {path}."
         )
-
-        if response.status_code == 429:
-            raise RateLimitReached()
-
-        if not response.ok:
-            raise RuntimeError(
-                f"GDDL API error {response.status_code}: "
-                f"{response.text[:1000]}"
-            )
-
-        payload = response.json()
-
-        if not isinstance(payload, dict):
-            raise RuntimeError(
-                "Unexpected GDDL response from " + path
-            )
-
-        return payload
 
 
 def fetch_account_page(client, page):
@@ -251,8 +308,8 @@ def begin_account(account):
 
 
 def process_submission_page(client, pending):
-    # Match the Colab script:
-    # The first request has NO pagination parameters.
+    # First request exactly matches the successful Colab approach:
+    # no pagination parameters.
     if pending["page"] == 0:
         payload = client.get(
             f"/user/{pending['id']}/submissions"
@@ -279,8 +336,6 @@ def process_submission_page(client, pending):
 
     if pending["page"] == 0:
         pending["submission_limit"] = limit
-
-        # Match the Colab pagination calculation.
         pending["total_pages"] = max(
             1,
             math.ceil(total / limit)
@@ -386,7 +441,6 @@ def main():
     try:
         while time.monotonic() - started < RUN_SECONDS:
 
-            # Fetch another directory page when needed.
             if state["account_index"] >= len(state["accounts"]):
                 accounts, total = fetch_account_page(
                     client,
@@ -440,17 +494,16 @@ def main():
                         flush=True,
                     )
 
-            # Save the exact resume position after every request.
+            # Preserve the exact resume position after every request.
             save_state(state)
 
             if completed_since_save >= 10:
                 save_scores(state)
                 completed_since_save = 0
 
-    except RateLimitReached:
+    except RateLimitReached as error:
         print(
-            "GDDL rate limit reached. "
-            "Progress saved for the next run.",
+            f"{error} Progress saved for the next run.",
             flush=True,
         )
 
