@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """Build the expanded Historical leaderboard.
 
@@ -14,7 +15,8 @@ Cross-platform account matching:
 - A clear-count ratio above 90% bypasses username similarity
 - Otherwise, username similarity contributes to the match score
 - Maximum historical skill gap: 20 points
-- Top 3 candidates per account before skill calculation
+- AREDL accounts without a regular Pointercrate Top 150 clear are skipped
+- All remaining account pairs are evaluated directly
 - Only mutual best matches are merged
 """
 
@@ -46,7 +48,6 @@ CLEAR_WEIGHT = 0.80
 USERNAME_WEIGHT = 0.20
 MINIMUM_MATCH_SCORE = 85.0
 MAXIMUM_SKILL_GAP = 20.0
-TOP_CANDIDATES_PER_ACCOUNT = 3
 
 
 # ---------------------------------------------------------------------------
@@ -314,17 +315,20 @@ def merge_exact_remaining_accounts(players):
 
 
 def calculate_account_skill_scores(players, levels, account_ids):
-    """Score candidate accounts with the same frozen model as the leaderboard."""
+    """Score selected accounts with the same frozen model as the leaderboard."""
     from historical_score import _freeze, _scorer
 
-    normalized_levels = {int(position): level for position, level in levels.items()}
+    normalized_levels = {
+        int(position): level
+        for position, level in levels.items()
+    }
     position_to_index = {
         position: index
         for index, position in enumerate(sorted(normalized_levels))
     }
 
-    # Freeze the complete, unmerged player pool so both platforms are scored
-    # against the same baseline.
+    # Freeze the complete, unmerged player pool so both platforms use
+    # the same comparison baseline.
     state = _freeze(players, normalized_levels)
     score_player = _scorer(state)
 
@@ -346,43 +350,21 @@ def calculate_account_skill_scores(players, levels, account_ids):
             continue
 
         if clear_indices not in score_cache:
-            score_cache[clear_indices] = score_player(clear_indices)
+            # NumPy interprets a tuple as multidimensional indexing.
+            # A list selects the intended indices in the 1-D array.
+            score_cache[clear_indices] = score_player(list(clear_indices))
 
         scores[account_id] = score_cache[clear_indices]
 
     return scores
 
 
-def _candidate_rank(candidate):
-    return (
-        -candidate["score"],
-        -candidate["coverage"],
-        -candidate["count_ratio"],
-        candidate["aredl_id"],
-        candidate["pc_id"],
-    )
-
-
-def _retain_top_candidate(candidate, by_account, limit):
-    """Keep a candidate if it ranks in the top N for either endpoint."""
-    key = (candidate["aredl_id"], candidate["pc_id"])
-
-    for account_id in key:
-        ranked = by_account[account_id]
-        ranked.append(candidate)
-        ranked.sort(key=_candidate_rank)
-
-        if len(ranked) > limit:
-            del ranked[limit:]
-
-
-def automatically_match_accounts(players, levels):
-    """Find and merge high-confidence AREDL/Pointercrate account pairs."""
+def automatically_match_accounts(players, levels, pointercrate_top150_positions):
+    """Directly evaluate AREDL/Pointercrate pairs, skipping ineligible AREDL accounts."""
     pc_ids = sorted(
         player_id for player_id in players
         if not str(player_id).startswith("aredl:")
     )
-
     aredl_ids = sorted(
         player_id for player_id in players
         if str(player_id).startswith("aredl:")
@@ -392,40 +374,14 @@ def automatically_match_accounts(players, levels):
         print("No cross-platform accounts available to match.", flush=True)
         return merge_exact_remaining_accounts(players)
 
+    top150_positions = {
+        int(position) for position in pointercrate_top150_positions
+    }
+
     clear_sets = {
-        player_id: {int(position) for position in player["levels"]}
+        player_id: {int(position) for position in player.get("levels", {})}
         for player_id, player in players.items()
     }
-
-    # Represent each Pointercrate account as a bit in a shared integer.
-    # Each level maps to a bitset of Pointercrate accounts that cleared it.
-    pc_index = {player_id: index for index, player_id in enumerate(pc_ids)}
-    pc_ids_by_index = pc_ids
-    pc_by_level = defaultdict(int)
-
-    for player_id in pc_ids:
-        account_bit = 1 << pc_index[player_id]
-        for position in clear_sets.get(player_id, ()):
-            pc_by_level[position] |= account_bit
-
-    # Also represent each account's clears as a bitset, making overlap
-    # calculations a single integer AND + bit_count().
-    all_positions = sorted({
-        position
-        for clears in clear_sets.values()
-        for position in clears
-    })
-    position_bits = {
-        position: 1 << index
-        for index, position in enumerate(all_positions)
-    }
-    account_masks = {}
-
-    for player_id, clears in clear_sets.items():
-        mask = 0
-        for position in clears:
-            mask |= position_bits[position]
-        account_masks[player_id] = mask
 
     username_variants_by_account = {
         player_id: username_variants(players[player_id].get("name", ""))
@@ -436,43 +392,44 @@ def automatically_match_accounts(players, levels):
         MINIMUM_MATCH_SCORE - USERNAME_WEIGHT * 100.0
     ) / CLEAR_WEIGHT
 
-    # Retain only each endpoint's top N candidates while scanning. This avoids
-    # building a potentially enormous list of all passing pairs in memory.
-    top_candidates_by_account = defaultdict(list)
+    candidates = []
     pair_checks = 0
-    passing_pairs = 0
+    skipped_no_top150 = 0
+    eligible_aredl = 0
 
-    print("Pruning cross-platform account candidates...", flush=True)
+    print(
+        f"Directly evaluating matches; Pointercrate Top 150 contains "
+        f"{len(top150_positions)} mapped levels.",
+        flush=True,
+    )
 
     for index, aredl_id in enumerate(aredl_ids, 1):
         aredl_clears = clear_sets.get(aredl_id, set())
-        aredl_mask = account_masks.get(aredl_id, 0)
 
-        if not aredl_clears:
+        # No clear in the regular Pointercrate Top 150 means no match.
+        if not (aredl_clears & top150_positions):
+            skipped_no_top150 += 1
             continue
 
-        # Union the Pointercrate account bitsets for every level this AREDL
-        # account cleared. This produces only accounts with >=1 shared clear.
-        possible_pc_mask = 0
-        for position in aredl_clears:
-            possible_pc_mask |= pc_by_level.get(position, 0)
+        eligible_aredl += 1
 
-        while possible_pc_mask:
-            lowest_bit = possible_pc_mask & -possible_pc_mask
-            pc_index_value = lowest_bit.bit_length() - 1
-            pc_id = pc_ids_by_index[pc_index_value]
-            possible_pc_mask ^= lowest_bit
+        # Compare this eligible AREDL account against Pointercrate accounts.
+        for pc_id in pc_ids:
             pair_checks += 1
-
             pc_clears = clear_sets.get(pc_id, set())
+
             if not pc_clears:
+                continue
+
+            shared = len(aredl_clears & pc_clears)
+
+            if not shared:
                 continue
 
             smaller_count = min(len(aredl_clears), len(pc_clears))
             larger_count = max(len(aredl_clears), len(pc_clears))
-            count_ratio = 100.0 * smaller_count / larger_count
 
-            shared = (aredl_mask & account_masks[pc_id]).bit_count()
+            count_ratio = 100.0 * smaller_count / larger_count
             coverage = 100.0 * shared / smaller_count
 
             # Even a perfect username match cannot qualify below this coverage.
@@ -480,8 +437,8 @@ def automatically_match_accounts(players, levels):
                 continue
 
             if count_ratio > 90.0:
-                # Strongly similar clear counts override username similarity.
                 username_score = 100.0
+                username_bypassed = True
             else:
                 variants_a = username_variants_by_account[aredl_id]
                 variants_b = username_variants_by_account[pc_id]
@@ -497,6 +454,8 @@ def automatically_match_accounts(players, levels):
                         for b in variants_b
                     )
 
+                username_bypassed = False
+
             combined_score = (
                 CLEAR_WEIGHT * coverage
                 + USERNAME_WEIGHT * username_score
@@ -505,8 +464,7 @@ def automatically_match_accounts(players, levels):
             if combined_score < MINIMUM_MATCH_SCORE:
                 continue
 
-            passing_pairs += 1
-            candidate = {
+            candidates.append({
                 "aredl_id": aredl_id,
                 "pc_id": pc_id,
                 "aredl_name": players[aredl_id]["name"],
@@ -514,36 +472,27 @@ def automatically_match_accounts(players, levels):
                 "coverage": coverage,
                 "count_ratio": count_ratio,
                 "username": username_score,
-                "username_bypassed": count_ratio > 90.0,
+                "username_bypassed": username_bypassed,
                 "score": combined_score,
-            }
-            _retain_top_candidate(
-                candidate,
-                top_candidates_by_account,
-                TOP_CANDIDATES_PER_ACCOUNT,
-            )
+            })
 
         if index % 100 == 0 or index == len(aredl_ids):
-            retained_keys = {
-                (candidate["aredl_id"], candidate["pc_id"])
-                for ranked in top_candidates_by_account.values()
-                for candidate in ranked
-            }
             print(
-                f"Candidate pruning: {index}/{len(aredl_ids)} AREDL accounts "
-                f"checked; {pair_checks:,} shared-clear pairs checked; "
-                f"{passing_pairs:,} passed filters; "
-                f"{len(retained_keys):,} top candidates retained.",
+                f"Direct matching: {index}/{len(aredl_ids)} AREDL accounts "
+                f"visited; {eligible_aredl:,} eligible; "
+                f"{skipped_no_top150:,} skipped for no Top 150 clear; "
+                f"{pair_checks:,} Pointercrate comparisons; "
+                f"{len(candidates):,} pairs passed clear/name filters.",
                 flush=True,
             )
 
-    candidate_map = {}
-
-    for ranked in top_candidates_by_account.values():
-        for candidate in ranked:
-            candidate_map[(candidate["aredl_id"], candidate["pc_id"])] = candidate
-
-    candidates = list(candidate_map.values())
+    print(
+        f"Direct matching checks complete: {eligible_aredl:,} eligible AREDL "
+        f"accounts, {skipped_no_top150:,} skipped, {pair_checks:,} "
+        f"Pointercrate comparisons, {len(candidates):,} pairs passed "
+        f"clear/name filters.",
+        flush=True,
+    )
 
     if not candidates:
         print(
@@ -559,16 +508,9 @@ def automatically_match_accounts(players, levels):
     }
 
     print(
-        f"Streaming top-{TOP_CANDIDATES_PER_ACCOUNT} pruning retained "
-        f"{len(candidates):,} pairs across "
-        f"{len(candidate_account_ids):,} accounts "
-        f"(from {passing_pairs:,} passing pairs).",
-        flush=True,
-    )
-
-    print(
-        f"Calculating skill estimates for {len(candidate_account_ids):,} "
-        f"candidate accounts...",
+        f"Calculating historical skill estimates for "
+        f"{len(candidate_account_ids):,} accounts involved in "
+        f"{len(candidates):,} possible matches...",
         flush=True,
     )
 
@@ -605,19 +547,30 @@ def automatically_match_accounts(players, levels):
         )
         return merge_exact_remaining_accounts(players)
 
+    # Keep the best qualifying pair for each endpoint.
     best_for_account = {}
 
     for candidate in qualified_candidates:
         for account_id in (candidate["aredl_id"], candidate["pc_id"]):
             previous = best_for_account.get(account_id)
 
-            if previous is None or candidate["score"] > previous["score"]:
+            if previous is None or (
+                candidate["score"],
+                candidate["coverage"],
+                candidate["count_ratio"],
+            ) > (
+                previous["score"],
+                previous["coverage"],
+                previous["count_ratio"],
+            ):
                 best_for_account[account_id] = candidate
 
     qualified_candidates.sort(
         key=lambda candidate: (
             -candidate["strength"],
             -candidate["score"],
+            -candidate["coverage"],
+            -candidate["count_ratio"],
             candidate["aredl_id"],
             candidate["pc_id"],
         )
@@ -671,7 +624,7 @@ def automatically_match_accounts(players, levels):
             flush=True,
         )
 
-    # Final fallback: exact names among accounts still unmatched after fuzzy matching.
+    # Final fallback: exact names among accounts still unmatched.
     exact_merged = merge_exact_remaining_accounts(players)
     return merged + exact_merged
 
@@ -1196,7 +1149,22 @@ def build_historical_dataset(pointercrate_players, pointercrate_levels):
         if player["levels"]
     }
 
-    automatically_match_accounts(expanded_players, historical_levels)
+    # Regular Pointercrate Top 150, mapped into historical level positions.
+    # This deliberately does not count Rated+ placements as part of the Top 150.
+    pointercrate_top150_positions = {
+        pc_position_map[int(pc_position)]
+        for pc_position in sorted(
+            pointercrate_levels,
+            key=lambda value: int(value),
+        )[:150]
+        if int(pc_position) in pc_position_map
+    }
+
+    automatically_match_accounts(
+        expanded_players,
+        historical_levels,
+        pointercrate_top150_positions,
+    )
 
     print(
         f"Historical leaderboard: {len(expanded_players)} players, "
