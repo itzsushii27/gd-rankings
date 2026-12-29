@@ -166,7 +166,11 @@ class GDDLClient:
         if response.status_code == 429:
             raise RateLimitReached()
 
-        response.raise_for_status()
+        if not response.ok:
+            raise RuntimeError(
+                f"GDDL API error {response.status_code}: "
+                f"{response.text[:1000]}"
+            )
 
         payload = response.json()
 
