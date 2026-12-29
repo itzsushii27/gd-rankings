@@ -257,73 +257,61 @@ def user_data(user):
 # Account matching
 # ---------------------------------------------------------------------------
 
-def calculate_account_skill_scores(players, levels, player_ids=None):
-    """Score selected accounts against one shared temporary player pool."""
-    from historical_score import _freeze, _match_levels, _scorer
+def merge_exact_remaining_accounts(players):
+    """Merge exact cross-platform username pairs left unmatched by fuzzy matching."""
+    by_name = defaultdict(list)
 
-    temporary_state = _freeze(players, levels)
-    position_map = _match_levels(temporary_state, levels)
-    score = _scorer(temporary_state)
+    for player_id, player in players.items():
+        name = normalized_username(player.get("name", ""))
+        if name:
+            by_name[name].append(player_id)
 
-    if player_ids is None:
-        player_ids = players.keys()
+    merged = []
 
-    scores = {}
-
-    for player_id in player_ids:
-        player = players.get(player_id)
-
-        if player is None:
+    for account_ids in by_name.values():
+        if len(account_ids) != 2:
             continue
 
-        clears = sorted({
-            position_map[int(position)]
-            for position in player["levels"]
-            if int(position) in position_map
+        aredl_ids = [
+            account_id for account_id in account_ids
+            if str(account_id).startswith("aredl:")
+        ]
+        pc_ids = [
+            account_id for account_id in account_ids
+            if not str(account_id).startswith("aredl:")
+        ]
+
+        if len(aredl_ids) != 1 or len(pc_ids) != 1:
+            continue
+
+        aredl_id = aredl_ids[0]
+        pc_id = pc_ids[0]
+        aredl_name = players[aredl_id]["name"]
+        pc_name = players[pc_id]["name"]
+
+        for position, level_id in players[aredl_id]["levels"].items():
+            players[pc_id]["levels"].setdefault(position, level_id)
+
+        del players[aredl_id]
+        merged.append({
+            "pc_id": pc_id,
+            "aredl_id": aredl_id,
+            "pc_name": pc_name,
+            "aredl_name": aredl_name,
         })
 
-        if clears:
-            scores[player_id] = score(clears)
-
-    return scores
-
-
-def prune_to_top_candidates(candidates, limit):
-    """Keep pairs ranked in the top `limit` for BOTH accounts."""
-    by_account = defaultdict(list)
-
-    for candidate in candidates:
-        by_account[candidate["aredl_id"]].append(candidate)
-        by_account[candidate["pc_id"]].append(candidate)
-
-    top_for_account = {}
-
-    for account_id, account_candidates in by_account.items():
-        account_candidates.sort(
-            key=lambda candidate: (
-                -candidate["score"],
-                candidate["aredl_id"],
-                candidate["pc_id"],
-            )
+    print(
+        f"Exact-name final pass: merged {len(merged)} remaining account pairs.",
+        flush=True,
+    )
+    for pair in merged:
+        print(
+            f"  {pair['pc_name']} <-> {pair['aredl_name']} "
+            f"| exact normalized name",
+            flush=True,
         )
 
-        top_for_account[account_id] = {
-            (candidate["aredl_id"], candidate["pc_id"])
-            for candidate in account_candidates[:limit]
-        }
-
-    retained = []
-
-    for candidate in candidates:
-        pair = (candidate["aredl_id"], candidate["pc_id"])
-
-        if (
-            pair in top_for_account.get(candidate["aredl_id"], set())
-            and pair in top_for_account.get(candidate["pc_id"], set())
-        ):
-            retained.append(candidate)
-
-    return retained
+    return merged
 
 
 def automatically_match_accounts(players, levels):
@@ -340,7 +328,7 @@ def automatically_match_accounts(players, levels):
 
     if not pc_ids or not aredl_ids:
         print("No cross-platform accounts available to match.", flush=True)
-        return []
+        return merge_exact_remaining_accounts(players)
 
     clear_sets = {
         player_id: {int(position) for position in player["levels"]}
@@ -426,7 +414,7 @@ def automatically_match_accounts(players, levels):
 
     if not candidates:
         print("No account pairs passed the clear and username filters.", flush=True)
-        return []
+        return merge_exact_remaining_accounts(players)
 
     before = len(candidates)
     candidates = prune_to_top_candidates(
@@ -449,7 +437,7 @@ def automatically_match_accounts(players, levels):
 
     if not candidates:
         print("No pairs survived top-candidate pruning.", flush=True)
-        return []
+        return merge_exact_remaining_accounts(players)
 
     print(
         f"Calculating skill estimates for {len(candidate_account_ids):,} "
@@ -488,7 +476,7 @@ def automatically_match_accounts(players, levels):
             "No account pairs passed the historical skill-gap filter.",
             flush=True,
         )
-        return []
+        return merge_exact_remaining_accounts(players)
 
     best_for_account = {}
 
@@ -556,7 +544,9 @@ def automatically_match_accounts(players, levels):
             flush=True,
         )
 
-    return merged
+    # Final fallback: exact names among accounts still unmatched after fuzzy matching.
+    exact_merged = merge_exact_remaining_accounts(players)
+    return merged + exact_merged
 
 
 # ---------------------------------------------------------------------------
