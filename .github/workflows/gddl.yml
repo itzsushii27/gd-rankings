@@ -1,0 +1,53 @@
+
+name: GDDL Data Collection
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gddl-data-collection
+  cancel-in-progress: false
+
+jobs:
+  scan-gddl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore AREDL activity cache
+        uses: actions/cache/restore@v4
+        with:
+          path: aredl_cache.json
+          key: aredl-activity-${{ github.run_id }}
+          restore-keys: |
+            aredl-activity-
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Scan GDDL accounts
+        run: python -u gddl_scores.py
+
+      - name: Commit GDDL progress
+        run: |
+          git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add gddl_scores.json gddl_state.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Update GDDL data"
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            git push
+          fi
