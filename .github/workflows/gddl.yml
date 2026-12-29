@@ -2,8 +2,7 @@
 name: GDDL Data Collection
 
 on:
-  schedule:
-    - cron: '*/5 * * * *'
+  # cron.surf: */5 * * * *
   workflow_dispatch:
 
 permissions:
