@@ -1,10 +1,11 @@
 
 #!/usr/bin/env python3
-"""Incrementally collect GDDL completion ratings."""
+"""Randomized, resumable GDDL account scanner."""
 
 import json
 import math
 import os
+import random
 import re
 import time
 from datetime import datetime, timezone
@@ -21,9 +22,7 @@ AREDL_CACHE = OUT_DIR / "aredl_cache.json"
 
 USER_PAGE_SIZE = 25
 RUN_SECONDS = 200
-ACCOUNT_DELAY_SECONDS = 0.1
 
-# Rate-limit protection.
 REQUEST_DELAY_SECONDS = 1.0
 MAX_RATE_LIMIT_RETRIES = 3
 
@@ -79,39 +78,6 @@ def load_aredl_names():
     return names
 
 
-def load_state():
-    try:
-        with STATE_FILE.open(encoding="utf-8") as file:
-            state = json.load(file)
-
-        if isinstance(state, dict):
-            state.setdefault("directory_page", 0)
-            state.setdefault("account_index", 0)
-            state.setdefault("accounts", [])
-            state.setdefault("pending", None)
-            state.setdefault("scanned_accounts", 0)
-            state.setdefault("total_accounts", 0)
-            state.setdefault("generation", 1)
-            state.setdefault("complete", False)
-            state.setdefault("players", {})
-            return state
-
-    except (OSError, ValueError):
-        pass
-
-    return {
-        "directory_page": 0,
-        "account_index": 0,
-        "accounts": [],
-        "pending": None,
-        "scanned_accounts": 0,
-        "total_accounts": 0,
-        "generation": 1,
-        "complete": False,
-        "players": {},
-    }
-
-
 def write_json(path, obj):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
@@ -127,16 +93,95 @@ def write_json(path, obj):
     os.replace(temporary, path)
 
 
+def load_state():
+    try:
+        with STATE_FILE.open(encoding="utf-8") as file:
+            state = json.load(file)
+
+        if not isinstance(state, dict):
+            raise ValueError("Invalid state")
+
+    except (OSError, ValueError):
+        state = {}
+
+    # Migrate the previous sequential scanner's state.
+    old_accounts = state.get("accounts", [])
+    old_index = int(state.get("account_index", 0) or 0)
+
+    accounts_by_id = state.get("accounts_by_id", {})
+
+    if not isinstance(accounts_by_id, dict):
+        accounts_by_id = {}
+
+    for account in old_accounts:
+        if isinstance(account, dict) and account.get("id") is not None:
+            account_id = str(account["id"])
+            accounts_by_id[account_id] = {
+                "id": account_id,
+                "name": account.get("name", account_id),
+            }
+
+    scanned_ids = set(
+        str(value) for value in state.get("scanned_ids", [])
+    )
+
+    # The old scanner had finished these accounts before its cursor.
+    for account in old_accounts[:old_index]:
+        if isinstance(account, dict) and account.get("id") is not None:
+            scanned_ids.add(str(account["id"]))
+
+    pages_seen = set(
+        int(value)
+        for value in state.get("directory_pages_seen", [])
+    )
+
+    # The old scanner had already fetched directory page zero.
+    if state.get("directory_page", 0) > 0 and old_accounts:
+        pages_seen.add(0)
+
+    pending_scans = state.get("pending_scans", {})
+
+    if not isinstance(pending_scans, dict):
+        pending_scans = {}
+
+    # Discard the old single-account pending scan. It will be
+    # restarted normally when that account is randomly selected.
+    players = state.get("players", {})
+
+    if not isinstance(players, dict):
+        players = {}
+
+    return {
+        "generation": int(state.get("generation", 1)),
+        "total_accounts": int(state.get("total_accounts", 0)),
+        "total_directory_pages": int(
+            state.get("total_directory_pages", 0)
+        ),
+        "directory_pages_seen": sorted(pages_seen),
+        "accounts_by_id": accounts_by_id,
+        "scanned_ids": sorted(scanned_ids),
+        "pending_scans": pending_scans,
+        "scanned_accounts": len(scanned_ids),
+        "complete": bool(state.get("complete", False)),
+        "players": players,
+    }
+
+
 def save_state(state):
+    state["scanned_accounts"] = len(state["scanned_ids"])
+    state["directory_pages_seen"] = sorted(
+        set(state["directory_pages_seen"])
+    )
+
     write_json(STATE_FILE, state)
 
 
 def save_scores(state):
     players = sorted(
         state["players"].values(),
-        key=lambda p: (
-            str(p["name"]).casefold(),
-            str(p["id"]),
+        key=lambda player: (
+            str(player["name"]).casefold(),
+            str(player["id"]),
         ),
     )
 
@@ -146,7 +191,7 @@ def save_scores(state):
         ),
         "complete": state["complete"],
         "generation": state["generation"],
-        "scanned_accounts": state["scanned_accounts"],
+        "scanned_accounts": len(state["scanned_ids"]),
         "total_accounts": state["total_accounts"],
         "player_count": len(players),
         "players": players,
@@ -163,8 +208,6 @@ class GDDLClient:
 
     def get(self, path, params=None):
         for attempt in range(MAX_RATE_LIMIT_RETRIES + 1):
-
-            # Pace every API request, including submission pages.
             elapsed = time.monotonic() - self.last_request_at
 
             if elapsed < REQUEST_DELAY_SECONDS:
@@ -191,19 +234,17 @@ class GDDLClient:
 
                 if attempt < MAX_RATE_LIMIT_RETRIES:
                     print(
-                        f"GDDL rate limited on {path}; "
-                        f"waiting {wait_seconds:g}s before retry "
+                        f"Rate limited on {path}; waiting "
+                        f"{wait_seconds:g}s "
                         f"({attempt + 1}/{MAX_RATE_LIMIT_RETRIES}).",
                         flush=True,
                     )
-
                     time.sleep(wait_seconds)
                     continue
 
                 raise RateLimitReached(
-                    f"GDDL HTTP 429 on {path} after "
-                    f"{MAX_RATE_LIMIT_RETRIES + 1} attempts "
-                    f"(Retry-After={retry_after!r})."
+                    f"GDDL HTTP 429 on {path}; "
+                    f"Retry-After={retry_after!r}"
                 )
 
             break
@@ -243,14 +284,10 @@ def fetch_account_page(client, page):
         accounts = root
         total = payload.get("total", len(accounts))
     else:
-        raise RuntimeError(
-            "Invalid GDDL account directory response."
-        )
+        raise RuntimeError("Invalid GDDL account directory response.")
 
     if not isinstance(accounts, list):
-        raise RuntimeError(
-            "GDDL account list was not a list."
-        )
+        raise RuntimeError("GDDL account list was not a list.")
 
     result = []
 
@@ -259,7 +296,6 @@ def fetch_account_page(client, page):
             continue
 
         account_id = account.get("id")
-
         name = (
             account.get("username")
             or account.get("name")
@@ -280,12 +316,52 @@ def fetch_account_page(client, page):
     return result, int(total or 0)
 
 
-def begin_account(account):
+def discover_random_directory_page(client, state):
+    total_pages = state["total_directory_pages"]
+    seen = set(state["directory_pages_seen"])
+
+    unseen = [
+        page for page in range(total_pages)
+        if page not in seen
+    ]
+
+    if not unseen:
+        return False
+
+    page = random.choice(unseen)
+
+    accounts, total = fetch_account_page(client, page)
+
+    if total:
+        state["total_accounts"] = total
+        state["total_directory_pages"] = math.ceil(
+            total / USER_PAGE_SIZE
+        )
+
+    state["directory_pages_seen"].append(page)
+
+    for account in accounts:
+        state["accounts_by_id"][account["id"]] = account
+
+    save_state(state)
+
+    print(
+        f"Discovered directory page {page + 1}/"
+        f"{state['total_directory_pages']} "
+        f"({len(accounts)} accounts).",
+        flush=True,
+    )
+
+    return True
+
+
+def begin_scan(account):
     return {
         "id": account["id"],
         "name": account["name"],
         "page": 0,
         "total_pages": None,
+        "submission_limit": 16,
         "best_rating": None,
         "hardest": None,
         "completed_levels": 0,
@@ -293,19 +369,17 @@ def begin_account(account):
     }
 
 
-def process_submission_page(client, pending):
-    # First request matches the successful Colab approach:
-    # no pagination parameters.
-    if pending["page"] == 0:
+def process_submission_page(client, scan):
+    if scan["page"] == 0:
         payload = client.get(
-            f"/user/{pending['id']}/submissions"
+            f"/user/{scan['id']}/submissions"
         )
     else:
         payload = client.get(
-            f"/user/{pending['id']}/submissions",
+            f"/user/{scan['id']}/submissions",
             params={
-                "limit": pending["submission_limit"],
-                "page": pending["page"],
+                "limit": scan["submission_limit"],
+                "page": scan["page"],
             },
         )
 
@@ -313,16 +387,15 @@ def process_submission_page(client, pending):
 
     if not isinstance(submissions, list):
         raise RuntimeError(
-            f"Invalid submissions response for account "
-            f"{pending['id']}."
+            f"Invalid submissions response for account {scan['id']}."
         )
 
     limit = int(payload.get("limit") or 16)
     total = int(payload.get("total") or 0)
 
-    if pending["page"] == 0:
-        pending["submission_limit"] = limit
-        pending["total_pages"] = max(
+    if scan["page"] == 0:
+        scan["submission_limit"] = limit
+        scan["total_pages"] = max(
             1,
             math.ceil(total / limit)
         )
@@ -344,7 +417,6 @@ def process_submission_page(client, pending):
         if not isinstance(meta, dict):
             meta = {}
 
-        # Exclude Platformer levels.
         if str(meta.get("levelType", "")).casefold() == "platformer":
             continue
 
@@ -358,46 +430,78 @@ def process_submission_page(client, pending):
         ).casefold()
 
         if "extreme" in difficulty:
-            pending["has_extreme"] = True
+            scan["has_extreme"] = True
 
-        pending["completed_levels"] += 1
+        scan["completed_levels"] += 1
 
         if (
-            pending["best_rating"] is None
-            or rating > pending["best_rating"]
+            scan["best_rating"] is None
+            or rating > scan["best_rating"]
         ):
-            pending["best_rating"] = rating
-            pending["hardest"] = (
+            scan["best_rating"] = rating
+            scan["hardest"] = (
                 meta.get("name") or "Unknown level"
             )
 
-    pending["page"] += 1
+    scan["page"] += 1
 
-    return pending["page"] >= pending["total_pages"]
+    return scan["page"] >= scan["total_pages"]
 
 
-def finish_account(state, pending, aredl_names):
+def finish_scan(state, scan, aredl_names):
+    account_id = scan["id"]
+
+    # Replace the previous result completely. This also removes
+    # a player's old result if they no longer have eligible clears.
+    state["players"].pop(account_id, None)
+
     if (
-        pending["completed_levels"] > 0
-        and pending["best_rating"] is not None
+        scan["completed_levels"] > 0
+        and scan["best_rating"] is not None
     ):
-        name = pending["name"]
+        name = scan["name"]
 
-        state["players"][pending["id"]] = {
-            "id": pending["id"],
+        state["players"][account_id] = {
+            "id": account_id,
             "name": name,
-            "score": round(pending["best_rating"], 2),
-            "hardest": pending["hardest"] or "Unknown level",
-            "completed_levels": pending["completed_levels"],
-            "has_extreme": pending["has_extreme"],
+            "score": round(scan["best_rating"], 2),
+            "hardest": scan["hardest"] or "Unknown level",
+            "completed_levels": scan["completed_levels"],
+            "has_extreme": scan["has_extreme"],
             "aredl_name_match": (
                 normalize_name(name) in aredl_names
             ),
         }
 
-    state["scanned_accounts"] += 1
-    state["account_index"] += 1
-    state["pending"] = None
+    state["scanned_ids"].append(account_id)
+    state["pending_scans"].pop(account_id, None)
+
+    state["scanned_ids"] = list(
+        dict.fromkeys(state["scanned_ids"])
+    )
+
+    state["scanned_accounts"] = len(state["scanned_ids"])
+
+
+def choose_account(state):
+    accounts = state["accounts_by_id"]
+    scanned = set(state["scanned_ids"])
+
+    # First priority: accounts never scanned before.
+    unseen = [
+        account_id for account_id in accounts
+        if account_id not in scanned
+    ]
+
+    if unseen:
+        return random.choice(unseen), False
+
+    # Once all discovered accounts have been scanned, refresh
+    # a random account. Its score is recalculated from scratch.
+    if accounts:
+        return random.choice(list(accounts.keys())), True
+
+    return None, False
 
 
 def main():
@@ -407,88 +511,96 @@ def main():
     aredl_names = load_aredl_names()
     client = GDDLClient()
 
-    if state["complete"]:
-        state["directory_page"] = 0
-        state["account_index"] = 0
-        state["accounts"] = []
-        state["pending"] = None
-        state["scanned_accounts"] = 0
-        state["generation"] += 1
-        state["complete"] = False
+    # Determine the directory page count if this is a fresh scan.
+    if state["total_directory_pages"] == 0:
+        accounts, total = fetch_account_page(client, 0)
+
+        state["total_accounts"] = total
+        state["total_directory_pages"] = math.ceil(
+            total / USER_PAGE_SIZE
+        )
+
+        state["directory_pages_seen"].append(0)
+
+        for account in accounts:
+            state["accounts_by_id"][account["id"]] = account
+
+        save_state(state)
 
     started = time.monotonic()
+    requests_this_run = 0
+    completed_this_run = 0
 
     print(
         f"GDDL generation {state['generation']}: "
-        f"{len(state['players'])} known players.",
+        f"{len(state['scanned_ids'])}/"
+        f"{state['total_accounts']} accounts scanned; "
+        f"{len(state['players'])} players with completions.",
         flush=True,
     )
 
     try:
-        # The time budget is checked between accounts, not pages.
-        # This ensures each account is fully processed before pausing.
         while time.monotonic() - started < RUN_SECONDS:
 
-            if state["account_index"] >= len(state["accounts"]):
-                accounts, total = fetch_account_page(
+            account_id, is_refresh = choose_account(state)
+
+            if account_id is None:
+                discovered = discover_random_directory_page(
                     client,
-                    state["directory_page"]
+                    state
                 )
 
-                if not accounts:
-                    state["complete"] = True
-                    save_state(state)
-                    save_scores(state)
+                if discovered:
+                    requests_this_run += 1
+                    continue
 
-                    print(
-                        "GDDL scan complete: "
-                        f"{state['scanned_accounts']:,} accounts scanned.",
-                        flush=True,
+                break
+
+            account = state["accounts_by_id"][account_id]
+
+            if account_id not in state["pending_scans"]:
+                state["pending_scans"][account_id] = begin_scan(
+                    account
+                )
+
+            scan = state["pending_scans"][account_id]
+
+            finished = process_submission_page(client, scan)
+            requests_this_run += 1
+
+            if finished:
+                finish_scan(state, scan, aredl_names)
+                completed_this_run += 1
+
+                if not state["complete"]:
+                    all_pages_seen = (
+                        len(set(state["directory_pages_seen"]))
+                        >= state["total_directory_pages"]
                     )
-                    return
 
-                state["accounts"] = accounts
-                state["account_index"] = 0
-                state["directory_page"] += 1
-                state["total_accounts"] = total
-                save_state(state)
+                    all_accounts_scanned = (
+                        len(state["scanned_ids"])
+                        >= len(state["accounts_by_id"])
+                    )
 
-            account = state["accounts"][state["account_index"]]
+                    if all_pages_seen and all_accounts_scanned:
+                        state["complete"] = True
 
-            if state["pending"] is None:
-                state["pending"] = begin_account(account)
-
-            pending = state["pending"]
-
-            # Finish all submission pages for this account.
-            while True:
-                finished = process_submission_page(client, pending)
-                save_state(state)
-
-                if finished:
-                    finish_account(state, pending, aredl_names)
-                    save_state(state)
-                    break
-
-            if state["scanned_accounts"] % 10 == 0:
                 print(
-                    "GDDL scan: "
-                    f"{state['scanned_accounts']:,}/"
-                    f"{state['total_accounts']:,} accounts; "
-                    f"{len(state['players']):,} players with completions.",
+                    f"{'Refreshed' if is_refresh else 'Scanned'} "
+                    f"{account['name']} "
+                    f"({len(state['scanned_ids'])}/"
+                    f"{state['total_accounts']} unique accounts; "
+                    f"{len(state['players'])} players).",
                     flush=True,
                 )
-                save_scores(state)
 
-            # Wait only after a fully completed account.
-            time.sleep(ACCOUNT_DELAY_SECONDS)
+            save_state(state)
+            save_scores(state)
 
     except RateLimitReached as error:
-        save_state(state)
-        save_scores(state)
-
         print(
-            f"{error} Stopping immediately; progress saved for the next run.",
+            f"{error} Stopping; progress saved.",
             flush=True,
         )
 
@@ -501,10 +613,11 @@ def main():
     save_scores(state)
 
     print(
-        "GDDL progress: "
-        f"{state['scanned_accounts']:,}/"
-        f"{state['total_accounts']:,} accounts scanned; "
-        f"{len(state['players']):,} players with completions.",
+        f"GDDL run finished: {requests_this_run} API requests, "
+        f"{completed_this_run} accounts completed, "
+        f"{len(state['scanned_ids'])}/{state['total_accounts']} "
+        f"unique accounts scanned, "
+        f"{len(state['players'])} players with completions.",
         flush=True,
     )
 
