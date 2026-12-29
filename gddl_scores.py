@@ -14,20 +14,17 @@ import requests
 
 API = "https://gdladder.com/api"
 OUT_DIR = Path(os.environ.get("OUT_DIR", "."))
+
 OUTPUT = OUT_DIR / "gddl_scores.json"
 STATE_FILE = OUT_DIR / "gddl_state.json"
 AREDL_CACHE = OUT_DIR / "aredl_cache.json"
 
 USER_PAGE_SIZE = 25
-SUBMISSION_PAGE_SIZE = 16
-
-# Stay below the API's request limit.
-REQUEST_INTERVAL = 0.70
-
-# Leave time for GitHub Actions to commit the results.
 RUN_SECONDS = 200
 
-HEADERS = {"User-Agent": "gd-rankings-gddl/1.0"}
+HEADERS = {
+    "User-Agent": "gd-rankings-gddl/1.0"
+}
 
 
 class RateLimitReached(Exception):
@@ -55,10 +52,12 @@ def load_aredl_names():
         if not isinstance(activity, dict):
             continue
 
-        for user in (
+        users = (
             activity.get("records", [])
             + activity.get("verifications", [])
-        ):
+        )
+
+        for user in users:
             if not isinstance(user, dict):
                 continue
 
@@ -113,7 +112,12 @@ def write_json(path, obj):
     temporary = path.with_suffix(".tmp")
 
     with temporary.open("w", encoding="utf-8") as file:
-        json.dump(obj, file, ensure_ascii=False, separators=(",", ":"))
+        json.dump(
+            obj,
+            file,
+            ensure_ascii=False,
+            separators=(",", ":")
+        )
 
     os.replace(temporary, path)
 
@@ -132,7 +136,9 @@ def save_scores(state):
     )
 
     output = {
-        "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "updated": datetime.now(timezone.utc).isoformat(
+            timespec="seconds"
+        ),
         "complete": state["complete"],
         "generation": state["generation"],
         "scanned_accounts": state["scanned_accounts"],
@@ -146,22 +152,15 @@ def save_scores(state):
 
 class GDDLClient:
     def __init__(self):
-        self.last_request = 0.0
+        self.session = requests.Session()
+        self.session.headers.update(HEADERS)
 
     def get(self, path, params=None):
-        elapsed = time.monotonic() - self.last_request
-
-        if elapsed < REQUEST_INTERVAL:
-            time.sleep(REQUEST_INTERVAL - elapsed)
-
-        response = requests.get(
+        response = self.session.get(
             API + path,
             params=params,
-            headers=HEADERS,
             timeout=35,
         )
-
-        self.last_request = time.monotonic()
 
         if response.status_code == 429:
             raise RateLimitReached()
@@ -201,10 +200,14 @@ def fetch_account_page(client, page):
         accounts = root
         total = payload.get("total", len(accounts))
     else:
-        raise RuntimeError("Invalid GDDL account directory response.")
+        raise RuntimeError(
+            "Invalid GDDL account directory response."
+        )
 
     if not isinstance(accounts, list):
-        raise RuntimeError("GDDL account list was not a list.")
+        raise RuntimeError(
+            "GDDL account list was not a list."
+        )
 
     result = []
 
@@ -213,6 +216,7 @@ def fetch_account_page(client, page):
             continue
 
         account_id = account.get("id")
+
         name = (
             account.get("username")
             or account.get("name")
@@ -247,54 +251,65 @@ def begin_account(account):
 
 
 def process_submission_page(client, pending):
-    payload = client.get(
-        f"/user/{pending['id']}/submissions",
-        params={
-            "limit": SUBMISSION_PAGE_SIZE,
-            "page": pending["page"],
-        },
-    )
+    # Match the Colab script:
+    # The first request has NO pagination parameters.
+    if pending["page"] == 0:
+        payload = client.get(
+            f"/user/{pending['id']}/submissions"
+        )
+    else:
+        payload = client.get(
+            f"/user/{pending['id']}/submissions",
+            params={
+                "limit": pending["submission_limit"],
+                "page": pending["page"],
+            },
+        )
 
     submissions = payload.get("submissions")
 
     if not isinstance(submissions, list):
         raise RuntimeError(
-            f"Invalid submissions response for account {pending['id']}."
+            f"Invalid submissions response for account "
+            f"{pending['id']}."
         )
 
-    limit = int(payload.get("limit") or SUBMISSION_PAGE_SIZE)
-    total = payload.get("total")
+    limit = int(payload.get("limit") or 16)
+    total = int(payload.get("total") or 0)
 
-    if total is not None:
+    if pending["page"] == 0:
+        pending["submission_limit"] = limit
+
+        # Match the Colab pagination calculation.
         pending["total_pages"] = max(
-            1, math.ceil(int(total) / limit)
+            1,
+            math.ceil(total / limit)
         )
 
     for submission in submissions:
         if not isinstance(submission, dict):
             continue
 
-        try:
-            progress = float(submission.get("progress", 0))
-        except (TypeError, ValueError):
+        if submission.get("progress") != 100:
             continue
 
-        if progress != 100:
-            continue
-
-        level = submission.get("Level")
+        level = submission.get("Level") or {}
+        meta = level.get("Meta") or {}
 
         if not isinstance(level, dict):
             continue
 
-        try:
-            rating = float(level.get("rating"))
-        except (TypeError, ValueError):
-            continue
-
-        meta = level.get("Meta")
         if not isinstance(meta, dict):
             meta = {}
+
+        # Exclude Platformer levels.
+        if str(meta.get("levelType", "")).casefold() == "platformer":
+            continue
+
+        try:
+            rating = float(level.get("rating", 0))
+        except (TypeError, ValueError):
+            continue
 
         difficulty = str(
             meta.get("difficulty", "")
@@ -316,15 +331,7 @@ def process_submission_page(client, pending):
 
     pending["page"] += 1
 
-    if pending["total_pages"] is not None:
-        return pending["page"] >= pending["total_pages"]
-
-    # Fallback if the API does not provide a total.
-    if len(submissions) < limit:
-        pending["total_pages"] = pending["page"]
-        return True
-
-    return False
+    return pending["page"] >= pending["total_pages"]
 
 
 def finish_account(state, pending, aredl_names):
@@ -368,7 +375,7 @@ def main():
         state["complete"] = False
 
     started = time.monotonic()
-    pages_since_public_save = 0
+    completed_since_save = 0
 
     print(
         f"GDDL generation {state['generation']}: "
@@ -379,10 +386,11 @@ def main():
     try:
         while time.monotonic() - started < RUN_SECONDS:
 
-            # Load the next directory page when necessary.
+            # Fetch another directory page when needed.
             if state["account_index"] >= len(state["accounts"]):
                 accounts, total = fetch_account_page(
-                    client, state["directory_page"]
+                    client,
+                    state["directory_page"]
                 )
 
                 if not accounts:
@@ -414,20 +422,35 @@ def main():
             finished = process_submission_page(client, pending)
 
             if finished:
-                finish_account(state, pending, aredl_names)
+                finish_account(
+                    state,
+                    pending,
+                    aredl_names
+                )
 
-            # Save the resume cursor after every successful page.
+                completed_since_save += 1
+
+                if state["scanned_accounts"] % 10 == 0:
+                    print(
+                        "GDDL scan: "
+                        f"{state['scanned_accounts']:,}/"
+                        f"{state['total_accounts']:,} accounts; "
+                        f"{len(state['players']):,} players with "
+                        "completions.",
+                        flush=True,
+                    )
+
+            # Save the exact resume position after every request.
             save_state(state)
 
-            pages_since_public_save += 1
-
-            if pages_since_public_save >= 8:
+            if completed_since_save >= 10:
                 save_scores(state)
-                pages_since_public_save = 0
+                completed_since_save = 0
 
     except RateLimitReached:
         print(
-            "GDDL rate limit reached. Progress saved for the next run.",
+            "GDDL rate limit reached. "
+            "Progress saved for the next run.",
             flush=True,
         )
 
