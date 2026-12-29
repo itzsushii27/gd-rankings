@@ -257,8 +257,11 @@ def user_data(user):
 # Account matching
 # ---------------------------------------------------------------------------
 
-def merge_exact_remaining_accounts(players):
-    """Merge exact cross-platform username pairs left unmatched by fuzzy matching."""
+def merge_exact_remaining_accounts(players, pointercrate_top150_positions):
+    """Merge exact-name pairs when exactly one account per platform has a Top 150 clear."""
+    top150_positions = {
+        int(position) for position in pointercrate_top150_positions
+    }
     by_name = defaultdict(list)
 
     for player_id, player in players.items():
@@ -269,18 +272,27 @@ def merge_exact_remaining_accounts(players):
     merged = []
 
     for account_ids in by_name.values():
-        if len(account_ids) != 2:
-            continue
+        # Accounts without a regular Pointercrate Top 150 clear do not
+        # participate in deciding whether this exact-name match is unique.
+        eligible_ids = [
+            account_id
+            for account_id in account_ids
+            if any(
+                int(position) in top150_positions
+                for position in players[account_id].get("levels", {})
+            )
+        ]
 
         aredl_ids = [
-            account_id for account_id in account_ids
+            account_id for account_id in eligible_ids
             if str(account_id).startswith("aredl:")
         ]
         pc_ids = [
-            account_id for account_id in account_ids
+            account_id for account_id in eligible_ids
             if not str(account_id).startswith("aredl:")
         ]
 
+        # Only merge an unambiguous one-to-one cross-platform pair.
         if len(aredl_ids) != 1 or len(pc_ids) != 1:
             continue
 
@@ -301,13 +313,13 @@ def merge_exact_remaining_accounts(players):
         })
 
     print(
-        f"Exact-name final pass: merged {len(merged)} remaining account pairs.",
+        f"Exact-name Top 150 final pass: merged {len(merged)} remaining account pairs.",
         flush=True,
     )
     for pair in merged:
         print(
             f"  {pair['pc_name']} <-> {pair['aredl_name']} "
-            f"| exact normalized name",
+            f"| unique exact-name Top 150 pair",
             flush=True,
         )
 
@@ -372,7 +384,7 @@ def automatically_match_accounts(players, levels, pointercrate_top150_positions)
 
     if not pc_ids or not aredl_ids:
         print("No cross-platform accounts available to match.", flush=True)
-        return merge_exact_remaining_accounts(players)
+        return merge_exact_remaining_accounts(players, pointercrate_top150_positions)
 
     top150_positions = {
         int(position) for position in pointercrate_top150_positions
@@ -499,7 +511,7 @@ def automatically_match_accounts(players, levels, pointercrate_top150_positions)
             "No account pairs passed the clear and username filters.",
             flush=True,
         )
-        return merge_exact_remaining_accounts(players)
+        return merge_exact_remaining_accounts(players, pointercrate_top150_positions)
 
     candidate_account_ids = {
         account_id
@@ -545,7 +557,7 @@ def automatically_match_accounts(players, levels, pointercrate_top150_positions)
             "No account pairs passed the historical skill-gap filter.",
             flush=True,
         )
-        return merge_exact_remaining_accounts(players)
+        return merge_exact_remaining_accounts(players, pointercrate_top150_positions)
 
     # Keep the best qualifying pair for each endpoint.
     best_for_account = {}
@@ -625,7 +637,7 @@ def automatically_match_accounts(players, levels, pointercrate_top150_positions)
         )
 
     # Final fallback: exact names among accounts still unmatched.
-    exact_merged = merge_exact_remaining_accounts(players)
+    exact_merged = merge_exact_remaining_accounts(players, pointercrate_top150_positions)
     return merged + exact_merged
 
 
