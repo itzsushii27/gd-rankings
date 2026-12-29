@@ -1,6 +1,6 @@
 
 #!/usr/bin/env python3
-"""Randomized, resumable GDDL account scanner."""
+"""Randomly scan GDDL accounts, completing one account before selecting another."""
 
 import json
 import math
@@ -20,10 +20,7 @@ OUTPUT = OUT_DIR / "gddl_scores.json"
 STATE_FILE = OUT_DIR / "gddl_state.json"
 AREDL_CACHE = OUT_DIR / "aredl_cache.json"
 
-USER_PAGE_SIZE = 25
 RUN_SECONDS = 200
-
-REQUEST_DELAY_SECONDS = 1.0
 MAX_RATE_LIMIT_RETRIES = 3
 
 HEADERS = {
@@ -104,16 +101,13 @@ def load_state():
     except (OSError, ValueError):
         state = {}
 
-    # Migrate the previous sequential scanner's state.
-    old_accounts = state.get("accounts", [])
-    old_index = int(state.get("account_index", 0) or 0)
-
     accounts_by_id = state.get("accounts_by_id", {})
 
     if not isinstance(accounts_by_id, dict):
         accounts_by_id = {}
 
-    for account in old_accounts:
+    # Migrate accounts from the previous scanner.
+    for account in state.get("accounts", []):
         if isinstance(account, dict) and account.get("id") is not None:
             account_id = str(account["id"])
             accounts_by_id[account_id] = {
@@ -125,27 +119,19 @@ def load_state():
         str(value) for value in state.get("scanned_ids", [])
     )
 
-    # The old scanner had finished these accounts before its cursor.
+    # Preserve the old sequential scanner's completed accounts.
+    old_accounts = state.get("accounts", [])
+    old_index = int(state.get("account_index", 0) or 0)
+
     for account in old_accounts[:old_index]:
         if isinstance(account, dict) and account.get("id") is not None:
             scanned_ids.add(str(account["id"]))
-
-    pages_seen = set(
-        int(value)
-        for value in state.get("directory_pages_seen", [])
-    )
-
-    # The old scanner had already fetched directory page zero.
-    if state.get("directory_page", 0) > 0 and old_accounts:
-        pages_seen.add(0)
 
     pending_scans = state.get("pending_scans", {})
 
     if not isinstance(pending_scans, dict):
         pending_scans = {}
 
-    # Discard the old single-account pending scan. It will be
-    # restarted normally when that account is randomly selected.
     players = state.get("players", {})
 
     if not isinstance(players, dict):
@@ -153,26 +139,18 @@ def load_state():
 
     return {
         "generation": int(state.get("generation", 1)),
-        "total_accounts": int(state.get("total_accounts", 0)),
-        "total_directory_pages": int(
-            state.get("total_directory_pages", 0)
-        ),
-        "directory_pages_seen": sorted(pages_seen),
+        "total_accounts": int(state.get("total_accounts", 84678) or 84678),
         "accounts_by_id": accounts_by_id,
         "scanned_ids": sorted(scanned_ids),
         "pending_scans": pending_scans,
         "scanned_accounts": len(scanned_ids),
-        "complete": bool(state.get("complete", False)),
+        "complete": False,
         "players": players,
     }
 
 
 def save_state(state):
     state["scanned_accounts"] = len(state["scanned_ids"])
-    state["directory_pages_seen"] = sorted(
-        set(state["directory_pages_seen"])
-    )
-
     write_json(STATE_FILE, state)
 
 
@@ -204,22 +182,14 @@ class GDDLClient:
     def __init__(self):
         self.session = requests.Session()
         self.session.headers.update(HEADERS)
-        self.last_request_at = 0.0
 
     def get(self, path, params=None):
         for attempt in range(MAX_RATE_LIMIT_RETRIES + 1):
-            elapsed = time.monotonic() - self.last_request_at
-
-            if elapsed < REQUEST_DELAY_SECONDS:
-                time.sleep(REQUEST_DELAY_SECONDS - elapsed)
-
             response = self.session.get(
                 API + path,
                 params=params,
                 timeout=35,
             )
-
-            self.last_request_at = time.monotonic()
 
             if response.status_code == 429:
                 retry_after = response.headers.get("Retry-After")
@@ -247,30 +217,34 @@ class GDDLClient:
                     f"Retry-After={retry_after!r}"
                 )
 
-            break
+            if not response.ok:
+                raise RuntimeError(
+                    f"GDDL API error {response.status_code} on {path}: "
+                    f"{response.text[:1000]}"
+                )
 
-        if not response.ok:
-            raise RuntimeError(
-                f"GDDL API error {response.status_code} on {path}: "
-                f"{response.text[:1000]}"
-            )
+            payload = response.json()
 
-        payload = response.json()
+            if not isinstance(payload, dict):
+                raise RuntimeError(
+                    "Unexpected GDDL response from " + path
+                )
 
-        if not isinstance(payload, dict):
-            raise RuntimeError(
-                "Unexpected GDDL response from " + path
-            )
+            return payload
 
-        return payload
+        raise RuntimeError("GDDL request retry loop ended unexpectedly.")
 
 
-def fetch_account_page(client, page):
+def fetch_random_account(client):
+    """
+    Ask GDDL for exactly one random non-bot account.
+    This uses the same random-page approach as the Colab scanner.
+    """
     payload = client.get(
         "/user",
         params={
-            "limit": USER_PAGE_SIZE,
-            "page": page,
+            "limit": 1,
+            "page": "random",
             "excludeBots": "true",
         },
     )
@@ -279,17 +253,19 @@ def fetch_account_page(client, page):
 
     if isinstance(root, dict):
         accounts = root.get("data", [])
-        total = root.get("total", payload.get("total", 0))
+
+        # Also accept an account object returned directly.
+        if not isinstance(accounts, list) and root.get("id") is not None:
+            accounts = [root]
+
     elif isinstance(root, list):
         accounts = root
-        total = payload.get("total", len(accounts))
+
     else:
-        raise RuntimeError("Invalid GDDL account directory response.")
+        accounts = []
 
     if not isinstance(accounts, list):
-        raise RuntimeError("GDDL account list was not a list.")
-
-    result = []
+        raise RuntimeError("Invalid random-account response from GDDL.")
 
     for account in accounts:
         if not isinstance(account, dict):
@@ -302,57 +278,18 @@ def fetch_account_page(client, page):
             or account.get("global_name")
         )
 
-        if account_id is None or not isinstance(name, str):
+        if account_id is None:
             continue
 
-        if not name.strip():
+        if not isinstance(name, str) or not name.strip():
             continue
 
-        result.append({
+        return {
             "id": str(account_id),
             "name": name.strip(),
-        })
+        }
 
-    return result, int(total or 0)
-
-
-def discover_random_directory_page(client, state):
-    total_pages = state["total_directory_pages"]
-    seen = set(state["directory_pages_seen"])
-
-    unseen = [
-        page for page in range(total_pages)
-        if page not in seen
-    ]
-
-    if not unseen:
-        return False
-
-    page = random.choice(unseen)
-
-    accounts, total = fetch_account_page(client, page)
-
-    if total:
-        state["total_accounts"] = total
-        state["total_directory_pages"] = math.ceil(
-            total / USER_PAGE_SIZE
-        )
-
-    state["directory_pages_seen"].append(page)
-
-    for account in accounts:
-        state["accounts_by_id"][account["id"]] = account
-
-    save_state(state)
-
-    print(
-        f"Discovered directory page {page + 1}/"
-        f"{state['total_directory_pages']} "
-        f"({len(accounts)} accounts).",
-        flush=True,
-    )
-
-    return True
+    return None
 
 
 def begin_scan(account):
@@ -370,13 +307,13 @@ def begin_scan(account):
 
 
 def process_submission_page(client, scan):
+    path = f"/user/{scan['id']}/submissions"
+
     if scan["page"] == 0:
-        payload = client.get(
-            f"/user/{scan['id']}/submissions"
-        )
+        payload = client.get(path)
     else:
         payload = client.get(
-            f"/user/{scan['id']}/submissions",
+            path,
             params={
                 "limit": scan["submission_limit"],
                 "page": scan["page"],
@@ -391,7 +328,7 @@ def process_submission_page(client, scan):
         )
 
     limit = int(payload.get("limit") or 16)
-    total = int(payload.get("total") or 0)
+    total = int(payload.get("total") or len(submissions))
 
     if scan["page"] == 0:
         scan["submission_limit"] = limit
@@ -451,8 +388,7 @@ def process_submission_page(client, scan):
 def finish_scan(state, scan, aredl_names):
     account_id = scan["id"]
 
-    # Replace the previous result completely. This also removes
-    # a player's old result if they no longer have eligible clears.
+    # Replace the account's previous result.
     state["players"].pop(account_id, None)
 
     if (
@@ -473,7 +409,9 @@ def finish_scan(state, scan, aredl_names):
             ),
         }
 
-    state["scanned_ids"].append(account_id)
+    if account_id not in state["scanned_ids"]:
+        state["scanned_ids"].append(account_id)
+
     state["pending_scans"].pop(account_id, None)
 
     state["scanned_ids"] = list(
@@ -483,58 +421,12 @@ def finish_scan(state, scan, aredl_names):
     state["scanned_accounts"] = len(state["scanned_ids"])
 
 
-def choose_account(state):
-    accounts = state["accounts_by_id"]
-    scanned = set(state["scanned_ids"])
-
-    # Finish an account that was already started before doing anything else.
-    pending = [
-        account_id for account_id in state["pending_scans"]
-        if account_id in accounts
-    ]
-
-    if pending:
-        account_id = sorted(pending)[0]
-        return account_id, account_id in scanned
-
-    # Start one previously unscanned account.
-    unseen = [
-        account_id for account_id in accounts
-        if account_id not in scanned
-    ]
-
-    if unseen:
-        return random.choice(unseen), False
-
-    # Once all discovered accounts have been scanned, refresh randomly.
-    if accounts:
-        return random.choice(list(accounts.keys())), True
-
-    return None, False
-
-
 def main():
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     state = load_state()
     aredl_names = load_aredl_names()
     client = GDDLClient()
-
-    # Determine the directory page count if this is a fresh scan.
-    if state["total_directory_pages"] == 0:
-        accounts, total = fetch_account_page(client, 0)
-
-        state["total_accounts"] = total
-        state["total_directory_pages"] = math.ceil(
-            total / USER_PAGE_SIZE
-        )
-
-        state["directory_pages_seen"].append(0)
-
-        for account in accounts:
-            state["accounts_by_id"][account["id"]] = account
-
-        save_state(state)
 
     started = time.monotonic()
     requests_this_run = 0
@@ -543,7 +435,7 @@ def main():
     print(
         f"GDDL generation {state['generation']}: "
         f"{len(state['scanned_ids'])}/"
-        f"{state['total_accounts']} accounts scanned; "
+        f"{state['total_accounts']} unique accounts scanned; "
         f"{len(state['players'])} players with completions.",
         flush=True,
     )
@@ -551,61 +443,74 @@ def main():
     try:
         while time.monotonic() - started < RUN_SECONDS:
 
-            account_id, is_refresh = choose_account(state)
+            # Resume an unfinished account before requesting another.
+            pending_ids = [
+                account_id
+                for account_id in state["pending_scans"]
+                if account_id in state["accounts_by_id"]
+            ]
 
-            if account_id is None:
-                discovered = discover_random_directory_page(
-                    client,
-                    state
+            if pending_ids:
+                account_id = sorted(pending_ids)[0]
+                account = state["accounts_by_id"][account_id]
+                is_refresh = account_id in set(state["scanned_ids"])
+
+            else:
+                # Get one random account directly from the API.
+                account = fetch_random_account(client)
+                requests_this_run += 1
+
+                if account is None:
+                    raise RuntimeError(
+                        "GDDL returned no account for a random-account request."
+                    )
+
+                account_id = account["id"]
+                state["accounts_by_id"][account_id] = account
+
+                is_refresh = (
+                    account_id in set(state["scanned_ids"])
                 )
 
-                if discovered:
-                    requests_this_run += 1
-                    continue
-
-                break
-
-            account = state["accounts_by_id"][account_id]
-
-            if account_id not in state["pending_scans"]:
                 state["pending_scans"][account_id] = begin_scan(
                     account
                 )
 
-            scan = state["pending_scans"][account_id]
-
-            finished = process_submission_page(client, scan)
-            requests_this_run += 1
-
-            if finished:
-                finish_scan(state, scan, aredl_names)
-                completed_this_run += 1
-
-                if not state["complete"]:
-                    all_pages_seen = (
-                        len(set(state["directory_pages_seen"]))
-                        >= state["total_directory_pages"]
-                    )
-
-                    all_accounts_scanned = (
-                        len(state["scanned_ids"])
-                        >= len(state["accounts_by_id"])
-                    )
-
-                    if all_pages_seen and all_accounts_scanned:
-                        state["complete"] = True
+                # Persist the account before starting its submissions.
+                save_state(state)
 
                 print(
-                    f"{'Refreshed' if is_refresh else 'Scanned'} "
-                    f"{account['name']} "
-                    f"({len(state['scanned_ids'])}/"
-                    f"{state['total_accounts']} unique accounts; "
-                    f"{len(state['players'])} players).",
+                    f"Selected random account: {account['name']}",
                     flush=True,
                 )
 
+            scan = state["pending_scans"][account_id]
+
+            # Finish this account before selecting another one.
+            # The runtime limit is checked only after the account finishes.
+            while True:
+                finished = process_submission_page(client, scan)
+                requests_this_run += 1
+
+                save_state(state)
+
+                if finished:
+                    break
+
+            finish_scan(state, scan, aredl_names)
+            completed_this_run += 1
+
             save_state(state)
             save_scores(state)
+
+            print(
+                f"{'Refreshed' if is_refresh else 'Scanned'} "
+                f"{account['name']} "
+                f"({len(state['scanned_ids'])}/"
+                f"{state['total_accounts']} unique accounts; "
+                f"{len(state['players'])} players with completions).",
+                flush=True,
+            )
 
     except RateLimitReached as error:
         print(
