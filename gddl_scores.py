@@ -487,7 +487,17 @@ def choose_account(state):
     accounts = state["accounts_by_id"]
     scanned = set(state["scanned_ids"])
 
-    # First priority: accounts never scanned before.
+    # Finish an account that was already started before doing anything else.
+    pending = [
+        account_id for account_id in state["pending_scans"]
+        if account_id in accounts
+    ]
+
+    if pending:
+        account_id = sorted(pending)[0]
+        return account_id, account_id in scanned
+
+    # Start one previously unscanned account.
     unseen = [
         account_id for account_id in accounts
         if account_id not in scanned
@@ -496,8 +506,7 @@ def choose_account(state):
     if unseen:
         return random.choice(unseen), False
 
-    # Once all discovered accounts have been scanned, refresh
-    # a random account. Its score is recalculated from scratch.
+    # Once all discovered accounts have been scanned, refresh randomly.
     if accounts:
         return random.choice(list(accounts.keys())), True
 
