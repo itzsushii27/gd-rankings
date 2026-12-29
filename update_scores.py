@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 """Leaderboard updater with Pointercrate current scoring and expanded AREDL history."""
 import json
@@ -14,8 +13,7 @@ from aredl_historical import build_historical_dataset
 from historical_score import historical_scores
 from rank_history import update_rank_history
 
-SOURCE = os.environ.get("SOURCE", "pointercrate
-")
+SOURCE = os.environ.get("SOURCE", "pointercrate")
 OUT_DIR = os.environ.get("OUT_DIR", ".")
 AS_OF = os.environ.get("AS_OF")
 ACTIVE_TOP = 150
@@ -26,6 +24,7 @@ HEADERS = {"User-Agent": "demonlist-leaderboard"}
 STATE_PATH = os.path.join(OUT_DIR, "state.json")
 SCORES_PATH = os.path.join(OUT_DIR, "scores.json")
 LEGACY_CACHE_PATH = os.path.join(OUT_DIR, "legacy_cache.json")
+RANK_HISTORY_PATH = os.path.join(OUT_DIR, "rank_history.json")
 
 
 def get(url, params=None):
@@ -304,7 +303,6 @@ def _matrix(players, levels, max_position=None):
 
 
 def main():
-    # Current Pointercrate scoring remains unchanged.
     current_players, current_levels = load_pointercrate()
 
     if not current_players:
@@ -322,7 +320,6 @@ def main():
     )
     cur_map = dict(zip(current_pids, map(float, cur_scores)))
 
-    # Refresh and expand the historical dataset.
     players, levels = build_historical_dataset(
         current_players, current_levels
     )
@@ -396,7 +393,6 @@ def main():
             "levels": lvl_list,
         })
 
-    # Current ranking remains primary; historical score remains the tie-breaker.
     rows.sort(
         key=lambda row: (
             -(row["score"] if row["score"] is not None else -1),
@@ -404,11 +400,30 @@ def main():
         )
     )
 
+    # Store one ranking snapshot per UTC date and calculate seven-day movement.
+    rank_history = {"snapshots": []}
+    if os.path.exists(RANK_HISTORY_PATH):
+        with open(RANK_HISTORY_PATH, encoding="utf-8") as f:
+            rank_history = json.load(f)
+
+    rank_history, rank_deltas, rank_history_changed = update_rank_history(
+        rows, rank_history, today
+    )
+
+    for row in rows:
+        player_id = str(row["id"])
+        row["rank_delta_current"] = rank_deltas["current"].get(player_id)
+        row["rank_delta_historical"] = rank_deltas["historical"].get(player_id)
+
     if os.path.exists(SCORES_PATH):
         with open(SCORES_PATH, encoding="utf-8") as f:
             old = json.load(f)
 
-        if old.get("players") == rows and new_state is None:
+        if (
+            old.get("players") == rows
+            and new_state is None
+            and not rank_history_changed
+        ):
             print("no changes - skipping write")
             return
 
@@ -424,9 +439,14 @@ def main():
 
     os.makedirs(OUT_DIR, exist_ok=True)
 
-    for path, obj in (
+    files_to_write = [
         (SCORES_PATH, out),
-    ) + (((STATE_PATH, new_state),) if new_state else ()):
+        (RANK_HISTORY_PATH, rank_history),
+    ]
+    if new_state:
+        files_to_write.append((STATE_PATH, new_state))
+
+    for path, obj in files_to_write:
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(obj, f, ensure_ascii=False)
