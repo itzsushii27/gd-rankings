@@ -8,7 +8,6 @@ import os
 import re
 import time
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import requests
@@ -22,10 +21,7 @@ AREDL_CACHE = OUT_DIR / "aredl_cache.json"
 
 USER_PAGE_SIZE = 25
 RUN_SECONDS = 200
-
-RATE_LIMIT_RETRIES = 5
-RATE_LIMIT_BASE_WAIT = 5
-RATE_LIMIT_MAX_WAIT = 60
+ACCOUNT_DELAY_SECONDS = 0.1
 
 HEADERS = {
     "User-Agent": "gd-rankings-gddl/1.0"
@@ -161,81 +157,33 @@ class GDDLClient:
         self.session.headers.update(HEADERS)
 
     def get(self, path, params=None):
-        for attempt in range(RATE_LIMIT_RETRIES + 1):
-            response = self.session.get(
-                API + path,
-                params=params,
-                timeout=35,
+        response = self.session.get(
+            API + path,
+            params=params,
+            timeout=35,
+        )
+
+        if response.status_code == 429:
+            retry_after = response.headers.get("Retry-After")
+            raise RateLimitReached(
+                f"GDDL HTTP 429 on {path} "
+                f"(Retry-After={retry_after!r})."
             )
 
-            if response.status_code == 429:
-                if attempt >= RATE_LIMIT_RETRIES:
-                    retry_after = response.headers.get("Retry-After")
-                    raise RateLimitReached(
-                        f"GDDL kept rate-limiting {path} after "
-                        f"{RATE_LIMIT_RETRIES} retries "
-                        f"(Retry-After={retry_after!r})."
-                    )
+        if not response.ok:
+            raise RuntimeError(
+                f"GDDL API error {response.status_code} on {path}: "
+                f"{response.text[:1000]}"
+            )
 
-                retry_after = response.headers.get("Retry-After")
-                wait = None
+        payload = response.json()
 
-                if retry_after:
-                    try:
-                        wait = max(1, float(retry_after))
-                    except ValueError:
-                        try:
-                            retry_time = parsedate_to_datetime(
-                                retry_after
-                            )
-                            wait = max(
-                                1,
-                                (
-                                    retry_time
-                                    - datetime.now(timezone.utc)
-                                ).total_seconds()
-                            )
-                        except (
-                            TypeError,
-                            ValueError,
-                            OverflowError
-                        ):
-                            wait = None
+        if not isinstance(payload, dict):
+            raise RuntimeError(
+                "Unexpected GDDL response from " + path
+            )
 
-                if wait is None:
-                    wait = min(
-                        RATE_LIMIT_BASE_WAIT * (2 ** attempt),
-                        RATE_LIMIT_MAX_WAIT,
-                    )
-
-                print(
-                    f"GDDL HTTP 429 on {path}; "
-                    f"waiting {wait:.1f}s before retry "
-                    f"{attempt + 1}/{RATE_LIMIT_RETRIES}.",
-                    flush=True,
-                )
-
-                time.sleep(wait)
-                continue
-
-            if not response.ok:
-                raise RuntimeError(
-                    f"GDDL API error {response.status_code} on {path}: "
-                    f"{response.text[:1000]}"
-                )
-
-            payload = response.json()
-
-            if not isinstance(payload, dict):
-                raise RuntimeError(
-                    "Unexpected GDDL response from " + path
-                )
-
-            return payload
-
-        raise RateLimitReached(
-            f"GDDL rate limit exhausted on {path}."
-        )
+        return payload
 
 
 def fetch_account_page(client, page):
@@ -308,7 +256,7 @@ def begin_account(account):
 
 
 def process_submission_page(client, pending):
-    # First request exactly matches the successful Colab approach:
+    # First request matches the successful Colab approach:
     # no pagination parameters.
     if pending["page"] == 0:
         payload = client.get(
@@ -349,10 +297,11 @@ def process_submission_page(client, pending):
             continue
 
         level = submission.get("Level") or {}
-        meta = level.get("Meta") or {}
 
         if not isinstance(level, dict):
             continue
+
+        meta = level.get("Meta") or {}
 
         if not isinstance(meta, dict):
             meta = {}
@@ -430,7 +379,6 @@ def main():
         state["complete"] = False
 
     started = time.monotonic()
-    completed_since_save = 0
 
     print(
         f"GDDL generation {state['generation']}: "
@@ -439,6 +387,8 @@ def main():
     )
 
     try:
+        # The time budget is checked between accounts, not pages.
+        # This ensures each account is fully processed before pausing.
         while time.monotonic() - started < RUN_SECONDS:
 
             if state["account_index"] >= len(state["accounts"]):
@@ -454,7 +404,7 @@ def main():
 
                     print(
                         "GDDL scan complete: "
-                        f"{state['scanned_accounts']} accounts scanned.",
+                        f"{state['scanned_accounts']:,} accounts scanned.",
                         flush=True,
                     )
                     return
@@ -463,7 +413,6 @@ def main():
                 state["account_index"] = 0
                 state["directory_page"] += 1
                 state["total_accounts"] = total
-
                 save_state(state)
 
             account = state["accounts"][state["account_index"]]
@@ -473,37 +422,35 @@ def main():
 
             pending = state["pending"]
 
-            finished = process_submission_page(client, pending)
+            # Finish all submission pages for this account.
+            while True:
+                finished = process_submission_page(client, pending)
+                save_state(state)
 
-            if finished:
-                finish_account(
-                    state,
-                    pending,
-                    aredl_names
+                if finished:
+                    finish_account(state, pending, aredl_names)
+                    save_state(state)
+                    break
+
+            if state["scanned_accounts"] % 10 == 0:
+                print(
+                    "GDDL scan: "
+                    f"{state['scanned_accounts']:,}/"
+                    f"{state['total_accounts']:,} accounts; "
+                    f"{len(state['players']):,} players with completions.",
+                    flush=True,
                 )
-
-                completed_since_save += 1
-
-                if state["scanned_accounts"] % 10 == 0:
-                    print(
-                        "GDDL scan: "
-                        f"{state['scanned_accounts']:,}/"
-                        f"{state['total_accounts']:,} accounts; "
-                        f"{len(state['players']):,} players with "
-                        "completions.",
-                        flush=True,
-                    )
-
-            # Preserve the exact resume position after every request.
-            save_state(state)
-
-            if completed_since_save >= 10:
                 save_scores(state)
-                completed_since_save = 0
+
+            # Wait only after a fully completed account.
+            time.sleep(ACCOUNT_DELAY_SECONDS)
 
     except RateLimitReached as error:
+        save_state(state)
+        save_scores(state)
+
         print(
-            f"{error} Progress saved for the next run.",
+            f"{error} Stopping immediately; progress saved for the next run.",
             flush=True,
         )
 
