@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 """Build the expanded Historical leaderboard.
 
@@ -16,7 +15,6 @@ Cross-platform account matching:
 - Minimum combined match score: 85%
 - Maximum historical skill gap: 20 points
 - Only mutual best matches are merged
-- Strongest candidates are processed first
 """
 
 from __future__ import annotations
@@ -284,10 +282,11 @@ def user_data(user):
 # Account matching
 # ---------------------------------------------------------------------------
 
-def calculate_account_skill_scores(players, levels):
-    """Score each separate account against one shared temporary pool.
+def calculate_account_skill_scores(players, levels, player_ids=None):
+    """Score selected accounts against one shared temporary player pool.
 
-    This uses the same F+E scorer and level mapping as historical_score.py.
+    The full player pool is retained so estimates remain comparable.
+    Only the requested accounts are individually scored.
     The temporary state is discarded; it does not freeze the real leaderboard.
     """
     from historical_score import _freeze, _match_levels, _scorer
@@ -296,12 +295,21 @@ def calculate_account_skill_scores(players, levels):
     position_map = _match_levels(temporary_state, levels)
     score = _scorer(temporary_state)
 
+    if player_ids is None:
+        player_ids = players.keys()
+
     scores = {}
 
-    for player_id, player in players.items():
+    for player_id in player_ids:
+        player = players.get(player_id)
+
+        if player is None:
+            continue
+
         clears = sorted({
             position_map[int(position)]
             for position in player["levels"]
+            if int(position) in position_map
         })
 
         if clears:
@@ -313,7 +321,13 @@ def calculate_account_skill_scores(players, levels):
 def automatically_match_accounts(players, levels):
     """Find and merge high-confidence AREDL/Pointercrate account pairs.
 
-    A candidate must:
+    Candidate pruning:
+    - Only compare accounts sharing at least one cleared level.
+    - Apply the mathematically safe minimum-coverage bound first.
+    - Calculate username similarity only for candidates that can pass.
+    - Calculate skill estimates only for accounts in viable pairs.
+
+    A final candidate must:
     - Have at least 85% combined match score.
     - Have no more than a 20-point historical skill gap.
     - Be the best candidate for BOTH accounts.
@@ -321,28 +335,22 @@ def automatically_match_accounts(players, levels):
     The combined match score is:
         0.80 * smaller-account clear coverage
         + 0.20 * username similarity
-
-    Each account can be used in at most one merge.
     """
-    pc_ids = {
+    pc_ids = sorted(
         player_id
         for player_id in players
         if not str(player_id).startswith("aredl:")
-    }
+    )
 
-    aredl_ids = {
+    aredl_ids = sorted(
         player_id
         for player_id in players
         if str(player_id).startswith("aredl:")
-    }
+    )
 
     if not pc_ids or not aredl_ids:
         print("No cross-platform accounts available to match.", flush=True)
         return []
-
-    print("Calculating account skill estimates...", flush=True)
-
-    skill_scores = calculate_account_skill_scores(players, levels)
 
     clear_sets = {
         player_id: {
@@ -359,22 +367,33 @@ def automatically_match_accounts(players, levels):
         for position in clear_sets.get(player_id, set()):
             pc_by_level[position].add(player_id)
 
+    # Even a 100% username match cannot compensate for coverage below
+    # this threshold. With the current weights, that bound is 81.25%.
+    minimum_coverage = (
+        MINIMUM_MATCH_SCORE - USERNAME_WEIGHT * 100.0
+    ) / CLEAR_WEIGHT
+
     candidates = []
+    candidate_account_ids = set()
 
-    print("Comparing cross-platform accounts...", flush=True)
+    print(
+        "Pruning cross-platform account candidates...",
+        flush=True,
+    )
 
-    for aredl_id in aredl_ids:
+    for index, aredl_id in enumerate(aredl_ids, 1):
         aredl_clears = clear_sets.get(aredl_id, set())
 
         if not aredl_clears:
             continue
 
+        # Only consider PC accounts sharing at least one clear.
         possible_pc = set()
 
         for position in aredl_clears:
             possible_pc.update(pc_by_level[position])
 
-        for pc_id in possible_pc:
+        for pc_id in sorted(possible_pc):
             pc_clears = clear_sets.get(pc_id, set())
 
             if not pc_clears:
@@ -388,6 +407,11 @@ def automatically_match_accounts(players, levels):
 
             coverage = 100.0 * shared / smaller_count
 
+            # Safe early rejection: even perfect username similarity
+            # would not make this pair reach the required combined score.
+            if coverage < minimum_coverage:
+                continue
+
             username_score = best_username_similarity(
                 players[aredl_id]["name"],
                 players[pc_id]["name"],
@@ -398,22 +422,7 @@ def automatically_match_accounts(players, levels):
                 + USERNAME_WEIGHT * username_score
             )
 
-            # Apply the combined score threshold.
             if combined_score < MINIMUM_MATCH_SCORE:
-                continue
-
-            # Both accounts need an independently calculated score.
-            if (
-                aredl_id not in skill_scores
-                or pc_id not in skill_scores
-            ):
-                continue
-
-            skill_gap = abs(
-                skill_scores[aredl_id] - skill_scores[pc_id]
-            )
-
-            if skill_gap > MAXIMUM_SKILL_GAP:
                 continue
 
             candidates.append({
@@ -424,21 +433,76 @@ def automatically_match_accounts(players, levels):
                 "coverage": coverage,
                 "username": username_score,
                 "score": combined_score,
-                "skill_gap": skill_gap,
-                "strength": max(
-                    skill_scores[aredl_id],
-                    skill_scores[pc_id],
-                ),
             })
 
+            candidate_account_ids.add(aredl_id)
+            candidate_account_ids.add(pc_id)
+
+        if index % 100 == 0 or index == len(aredl_ids):
+            print(
+                f"Candidate pruning: {index}/{len(aredl_ids)} "
+                f"AREDL accounts checked; "
+                f"{len(candidates)} possible pairs.",
+                flush=True,
+            )
+
     if not candidates:
-        print("No account pairs passed the matching thresholds.", flush=True)
+        print("No account pairs passed the clear and username filters.", flush=True)
+        return []
+
+    # Only now calculate historical skill estimates, and only for accounts
+    # that survived the cheap candidate filters.
+    print(
+        f"Calculating skill estimates for "
+        f"{len(candidate_account_ids)} candidate accounts...",
+        flush=True,
+    )
+
+    skill_scores = calculate_account_skill_scores(
+        players,
+        levels,
+        candidate_account_ids,
+    )
+
+    # Apply the existing historical skill-gap requirement.
+    qualified_candidates = []
+
+    for candidate in candidates:
+        aredl_id = candidate["aredl_id"]
+        pc_id = candidate["pc_id"]
+
+        if (
+            aredl_id not in skill_scores
+            or pc_id not in skill_scores
+        ):
+            continue
+
+        skill_gap = abs(
+            skill_scores[aredl_id] - skill_scores[pc_id]
+        )
+
+        if skill_gap > MAXIMUM_SKILL_GAP:
+            continue
+
+        candidate["skill_gap"] = skill_gap
+        candidate["strength"] = max(
+            skill_scores[aredl_id],
+            skill_scores[pc_id],
+        )
+
+        qualified_candidates.append(candidate)
+
+    if not qualified_candidates:
+        print(
+            "No account pairs passed the historical skill-gap filter.",
+            flush=True,
+        )
         return []
 
     # Find the single best candidate for each account.
     best_for_account = {}
 
-    for candidate in candidates:
+    for candidate in qualified_candidates:
         aredl_id = candidate["aredl_id"]
         pc_id = candidate["pc_id"]
 
@@ -452,17 +516,19 @@ def automatically_match_accounts(players, levels):
                 best_for_account[account_id] = candidate
 
     # Strongest accounts first; ties go to the higher match score.
-    candidates.sort(
+    qualified_candidates.sort(
         key=lambda candidate: (
             -candidate["strength"],
             -candidate["score"],
+            candidate["aredl_id"],
+            candidate["pc_id"],
         )
     )
 
     merged = []
     used_accounts = set()
 
-    for candidate in candidates:
+    for candidate in qualified_candidates:
         aredl_id = candidate["aredl_id"]
         pc_id = candidate["pc_id"]
 
