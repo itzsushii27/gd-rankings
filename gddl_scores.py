@@ -18,7 +18,7 @@ OUTPUT = OUT_DIR / "gddl_scores.json"
 STATE_FILE = OUT_DIR / "gddl_state.json"
 AREDL_CACHE = OUT_DIR / "aredl_cache.json"
 
-USER_PAGE_SIZE = 100
+USER_PAGE_SIZE = 25
 SUBMISSION_PAGE_SIZE = 16
 
 # Stay below the API's request limit.
