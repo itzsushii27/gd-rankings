@@ -23,6 +23,10 @@ USER_PAGE_SIZE = 25
 RUN_SECONDS = 200
 ACCOUNT_DELAY_SECONDS = 0.1
 
+# Rate-limit protection.
+REQUEST_DELAY_SECONDS = 1.0
+MAX_RATE_LIMIT_RETRIES = 3
+
 HEADERS = {
     "User-Agent": "gd-rankings-gddl/1.0"
 }
@@ -155,20 +159,54 @@ class GDDLClient:
     def __init__(self):
         self.session = requests.Session()
         self.session.headers.update(HEADERS)
+        self.last_request_at = 0.0
 
     def get(self, path, params=None):
-        response = self.session.get(
-            API + path,
-            params=params,
-            timeout=35,
-        )
+        for attempt in range(MAX_RATE_LIMIT_RETRIES + 1):
 
-        if response.status_code == 429:
-            retry_after = response.headers.get("Retry-After")
-            raise RateLimitReached(
-                f"GDDL HTTP 429 on {path} "
-                f"(Retry-After={retry_after!r})."
+            # Pace every API request, including submission pages.
+            elapsed = time.monotonic() - self.last_request_at
+
+            if elapsed < REQUEST_DELAY_SECONDS:
+                time.sleep(REQUEST_DELAY_SECONDS - elapsed)
+
+            response = self.session.get(
+                API + path,
+                params=params,
+                timeout=35,
             )
+
+            self.last_request_at = time.monotonic()
+
+            if response.status_code == 429:
+                retry_after = response.headers.get("Retry-After")
+
+                try:
+                    wait_seconds = max(1.0, float(retry_after))
+                except (TypeError, ValueError):
+                    wait_seconds = min(
+                        60.0,
+                        5.0 * (attempt + 1)
+                    )
+
+                if attempt < MAX_RATE_LIMIT_RETRIES:
+                    print(
+                        f"GDDL rate limited on {path}; "
+                        f"waiting {wait_seconds:g}s before retry "
+                        f"({attempt + 1}/{MAX_RATE_LIMIT_RETRIES}).",
+                        flush=True,
+                    )
+
+                    time.sleep(wait_seconds)
+                    continue
+
+                raise RateLimitReached(
+                    f"GDDL HTTP 429 on {path} after "
+                    f"{MAX_RATE_LIMIT_RETRIES + 1} attempts "
+                    f"(Retry-After={retry_after!r})."
+                )
+
+            break
 
         if not response.ok:
             raise RuntimeError(
