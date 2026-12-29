@@ -1,7 +1,9 @@
+
 #!/usr/bin/env python3
 """Leaderboard updater with Pointercrate current scoring and expanded AREDL history."""
 import json
 import os
+import re
 import sys
 import time
 from datetime import date, datetime, timezone
@@ -25,6 +27,7 @@ STATE_PATH = os.path.join(OUT_DIR, "state.json")
 SCORES_PATH = os.path.join(OUT_DIR, "scores.json")
 LEGACY_CACHE_PATH = os.path.join(OUT_DIR, "legacy_cache.json")
 RANK_HISTORY_PATH = os.path.join(OUT_DIR, "rank_history.json")
+GDDL_PATH = os.path.join(OUT_DIR, "gddl_scores.json")
 
 
 def get(url, params=None):
@@ -302,6 +305,89 @@ def _matrix(players, levels, max_position=None):
     )
 
 
+def append_gddl_players(rows):
+    """Add eligible GDDL-only accounts to the Historical leaderboard."""
+    if not os.path.exists(GDDL_PATH):
+        print("No GDDL scores file found; skipping GDDL accounts.", flush=True)
+        return
+
+    with open(GDDL_PATH, encoding="utf-8") as f:
+        data = json.load(f)
+
+    def normalize(name):
+        name = re.sub(r"\[[^\]]*\]", "", str(name or ""))
+        return re.sub(r"\s+", " ", name).strip().casefold()
+
+    existing_names = {
+        normalize(row.get("name"))
+        for row in rows
+        if normalize(row.get("name"))
+    }
+
+    best_by_name = {}
+
+    for player in data.get("players", []):
+        if not isinstance(player, dict):
+            continue
+
+        name = str(player.get("name") or "").strip()
+        normalized = normalize(name)
+
+        if not normalized or normalized in existing_names:
+            continue
+
+        # Ignore GDDL only if BOTH conditions are true.
+        if player.get("has_extreme") and player.get("aredl_name_match"):
+            continue
+
+        try:
+            rating = float(player["score"])
+        except (KeyError, TypeError, ValueError):
+            continue
+
+        if not np.isfinite(rating):
+            continue
+
+        previous = best_by_name.get(normalized)
+
+        if previous is None or rating > previous["rating"]:
+            best_by_name[normalized] = {
+                "player": player,
+                "rating": rating,
+            }
+
+    added = 0
+
+    for normalized, entry in best_by_name.items():
+        player = entry["player"]
+        rating = round(entry["rating"], 2)
+        hardest = player.get("hardest") or "Unknown level"
+
+        rows.append({
+            "id": "gddl:" + str(player["id"]),
+            "name": player["name"],
+            "score": None,
+            "hist": rating,
+            "clears": int(player.get("completed_levels", 0)),
+            "active_clears": 0,
+            "hardest": {
+                "position": None,
+                "name": hardest,
+            },
+            "hist_hardest": {
+                "position": None,
+                "name": hardest,
+            },
+            "levels": [],
+            "source": "GDDL",
+        })
+
+        existing_names.add(normalized)
+        added += 1
+
+    print(f"Added {added} GDDL-only accounts to Historical.", flush=True)
+
+
 def main():
     current_players, current_levels = load_pointercrate()
 
@@ -392,6 +478,9 @@ def main():
             },
             "levels": lvl_list,
         })
+
+    # Add GDDL-only players after calculating the established historical scores.
+    append_gddl_players(rows)
 
     rows.sort(
         key=lambda row: (
