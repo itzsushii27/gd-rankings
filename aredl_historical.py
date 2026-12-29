@@ -11,9 +11,9 @@ Overlapping levels are merged by Geometry Dash level ID.
 Player clears are deduplicated per level.
 
 Cross-platform account matching:
-- 80% smaller-account clear coverage
-- 20% username similarity
-- Minimum combined match score: 85%
+- Clear overlap is the primary match signal
+- A clear-count ratio above 90% bypasses username similarity
+- Otherwise, username similarity contributes to the match score
 - Maximum historical skill gap: 20 points
 - Top 3 candidates per account before skill calculation
 - Only mutual best matches are merged
@@ -378,17 +378,24 @@ def automatically_match_accounts(players, levels):
             if not pc_clears:
                 continue
 
-            shared = len(aredl_clears & pc_clears)
             smaller_count = min(len(aredl_clears), len(pc_clears))
+            larger_count = max(len(aredl_clears), len(pc_clears))
+            count_ratio = 100.0 * smaller_count / larger_count
+
+            shared = len(aredl_clears & pc_clears)
             coverage = 100.0 * shared / smaller_count
 
             if coverage < minimum_coverage:
                 continue
 
-            username_score = best_username_similarity(
-                players[aredl_id]["name"],
-                players[pc_id]["name"],
-            )
+            if count_ratio > 90.0:
+                # Strongly similar clear counts override username similarity.
+                username_score = 100.0
+            else:
+                username_score = best_username_similarity(
+                    players[aredl_id]["name"],
+                    players[pc_id]["name"],
+                )
 
             combined_score = (
                 CLEAR_WEIGHT * coverage
@@ -404,7 +411,9 @@ def automatically_match_accounts(players, levels):
                 "aredl_name": players[aredl_id]["name"],
                 "pc_name": players[pc_id]["name"],
                 "coverage": coverage,
+                "count_ratio": count_ratio,
                 "username": username_score,
+                "username_bypassed": count_ratio > 90.0,
                 "score": combined_score,
             })
 
@@ -531,10 +540,17 @@ def automatically_match_accounts(players, levels):
     print(f"Automatically merged {len(merged)} account pairs.", flush=True)
 
     for candidate in merged:
+        username_text = (
+            "BYPASSED"
+            if candidate.get("username_bypassed")
+            else f"{candidate['username']:.2f}%"
+        )
+
         print(
             f"  {candidate['pc_name']} <-> {candidate['aredl_name']} | "
             f"coverage {candidate['coverage']:.2f}% | "
-            f"username {candidate['username']:.2f}% | "
+            f"count ratio {candidate['count_ratio']:.2f}% | "
+            f"username {username_text} | "
             f"combined {candidate['score']:.2f}% | "
             f"skill gap {candidate['skill_gap']:.2f}",
             flush=True,
