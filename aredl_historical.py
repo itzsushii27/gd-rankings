@@ -312,6 +312,38 @@ def merge_exact_remaining_accounts(players):
 
     return merged
 
+def prune_to_top_candidates(candidates, limit):
+    """Keep pairs ranked in the top N for either account."""
+    by_account = defaultdict(list)
+
+    for candidate in candidates:
+        by_account[candidate["aredl_id"]].append(candidate)
+        by_account[candidate["pc_id"]].append(candidate)
+
+    selected = set()
+
+    for account_candidates in by_account.values():
+        ranked = sorted(
+            account_candidates,
+            key=lambda c: (
+                -c["score"],
+                -c["coverage"],
+                -c["count_ratio"],
+                c["aredl_id"],
+                c["pc_id"],
+            ),
+        )
+
+        for candidate in ranked[:limit]:
+            selected.add((
+                candidate["aredl_id"],
+                candidate["pc_id"],
+            ))
+
+    return [
+        candidate for candidate in candidates
+        if (candidate["aredl_id"], candidate["pc_id"]) in selected
+    ]
 
 def automatically_match_accounts(players, levels):
     """Find and merge high-confidence AREDL/Pointercrate account pairs."""
