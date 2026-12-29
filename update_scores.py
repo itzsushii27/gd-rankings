@@ -12,8 +12,10 @@ import requests
 
 from aredl_historical import build_historical_dataset
 from historical_score import historical_scores
+from rank_history import update_rank_history
 
-SOURCE = os.environ.get("SOURCE", "pointercrate")
+SOURCE = os.environ.get("SOURCE", "pointercrate
+")
 OUT_DIR = os.environ.get("OUT_DIR", ".")
 AS_OF = os.environ.get("AS_OF")
 ACTIVE_TOP = 150
