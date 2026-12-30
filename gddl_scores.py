@@ -1,6 +1,5 @@
 
 #!/usr/bin/env python3
-"""Randomly scan GDDL accounts, completing one account before selecting another."""
 
 import json
 import math
@@ -12,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
+
 
 API = "https://gdladder.com/api"
 OUT_DIR = Path(os.environ.get("OUT_DIR", "."))
@@ -28,14 +28,25 @@ HEADERS = {
 }
 
 
-class RateLimitReached(Exception):
-    pass
-
-
 def normalize_name(value):
     value = re.sub(r"\[[^\]]*\]", "", str(value or ""))
     value = re.sub(r"\s+", " ", value).strip()
     return value.casefold()
+
+
+def write_json(path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+
+    with temporary.open("w", encoding="utf-8") as file:
+        json.dump(
+            obj,
+            file,
+            ensure_ascii=False,
+            separators=(",", ":")
+        )
+
+    os.replace(temporary, path)
 
 
 def load_aredl_names():
@@ -75,28 +86,13 @@ def load_aredl_names():
     return names
 
 
-def write_json(path, obj):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-
-    with temporary.open("w", encoding="utf-8") as file:
-        json.dump(
-            obj,
-            file,
-            ensure_ascii=False,
-            separators=(",", ":")
-        )
-
-    os.replace(temporary, path)
-
-
 def load_state():
     try:
         with STATE_FILE.open(encoding="utf-8") as file:
             state = json.load(file)
 
         if not isinstance(state, dict):
-            raise ValueError("Invalid state")
+            raise ValueError("Invalid state file.")
 
     except (OSError, ValueError):
         state = {}
@@ -119,7 +115,7 @@ def load_state():
         str(value) for value in state.get("scanned_ids", [])
     )
 
-    # Preserve the old sequential scanner's completed accounts.
+    # Preserve completed accounts from the previous sequential scanner.
     old_accounts = state.get("accounts", [])
     old_index = int(state.get("account_index", 0) or 0)
 
@@ -139,11 +135,12 @@ def load_state():
 
     return {
         "generation": int(state.get("generation", 1)),
-        "total_accounts": int(state.get("total_accounts", 84678) or 84678),
+        "total_accounts": int(
+            state.get("total_accounts", 84678) or 84678
+        ),
         "accounts_by_id": accounts_by_id,
         "scanned_ids": sorted(scanned_ids),
         "pending_scans": pending_scans,
-        "scanned_accounts": len(scanned_ids),
         "complete": False,
         "players": players,
     }
@@ -178,10 +175,15 @@ def save_scores(state):
     write_json(OUTPUT, output)
 
 
+class RateLimitReached(Exception):
+    pass
+
+
 class GDDLClient:
     def __init__(self):
         self.session = requests.Session()
         self.session.headers.update(HEADERS)
+        self.account_total = None
 
     def get(self, path, params=None):
         for attempt in range(MAX_RATE_LIMIT_RETRIES + 1):
@@ -192,12 +194,15 @@ class GDDLClient:
             )
 
             if response.status_code == 429:
-    retry_after = response.headers.get("Retry-After")
+                retry_after = response.headers.get("Retry-After")
 
-    try:
-        wait_seconds = min(5.0, max(1.0, float(retry_after)))
-    except (TypeError, ValueError):
-        wait_seconds = 2.0
+                try:
+                    wait_seconds = min(
+                        5.0,
+                        max(1.0, float(retry_after))
+                    )
+                except (TypeError, ValueError):
+                    wait_seconds = 2.0
 
                 if attempt < MAX_RATE_LIMIT_RETRIES:
                     print(
@@ -210,14 +215,14 @@ class GDDLClient:
                     continue
 
                 raise RateLimitReached(
-                    f"GDDL HTTP 429 on {path}; "
-                    f"Retry-After={retry_after!r}"
+                    f"GDDL rate limit on {path}. "
+                    "Stopping this run; progress is saved."
                 )
 
             if not response.ok:
                 raise RuntimeError(
-                    f"GDDL API error {response.status_code} on {path}: "
-                    f"{response.text[:1000]}"
+                    f"GDDL API error {response.status_code} "
+                    f"on {path}: {response.text[:1000]}"
                 )
 
             payload = response.json()
@@ -229,16 +234,15 @@ class GDDLClient:
 
             return payload
 
-        raise RuntimeError("GDDL request retry loop ended unexpectedly.")
-
+        raise RuntimeError("Request retry loop ended unexpectedly.")
 
 
 def fetch_random_account(client):
     """
-    Fetch one randomly selected GDDL account.
-    Cache the total account count so it only needs to be fetched once.
+    Get the total number of accounts, then select one random account
+    using an integer page number and limit=1.
     """
-    if not hasattr(client, "account_total"):
+    if client.account_total is None:
         payload = client.get(
             "/user",
             params={
@@ -251,7 +255,9 @@ def fetch_random_account(client):
         client.account_total = int(payload.get("total", 0))
 
         if client.account_total <= 0:
-            raise RuntimeError("GDDL returned an invalid account total.")
+            raise RuntimeError(
+                "GDDL returned an invalid account total."
+            )
 
     random_page = random.randrange(client.account_total)
 
@@ -285,49 +291,6 @@ def fetch_random_account(client):
         "id": str(account_id),
         "name": str(name).strip(),
     }
-
-
-    root = payload.get("data", payload)
-
-    if isinstance(root, dict):
-        accounts = root.get("data", [])
-
-        # Also accept an account object returned directly.
-        if not isinstance(accounts, list) and root.get("id") is not None:
-            accounts = [root]
-
-    elif isinstance(root, list):
-        accounts = root
-
-    else:
-        accounts = []
-
-    if not isinstance(accounts, list):
-        raise RuntimeError("Invalid random-account response from GDDL.")
-
-    for account in accounts:
-        if not isinstance(account, dict):
-            continue
-
-        account_id = account.get("id")
-        name = (
-            account.get("username")
-            or account.get("name")
-            or account.get("global_name")
-        )
-
-        if account_id is None:
-            continue
-
-        if not isinstance(name, str) or not name.strip():
-            continue
-
-        return {
-            "id": str(account_id),
-            "name": name.strip(),
-        }
-
-    return None
 
 
 def begin_scan(account):
@@ -426,7 +389,7 @@ def process_submission_page(client, scan):
 def finish_scan(state, scan, aredl_names):
     account_id = scan["id"]
 
-    # Replace the account's previous result.
+    # Replace any previous result for this account.
     state["players"].pop(account_id, None)
 
     if (
@@ -456,8 +419,6 @@ def finish_scan(state, scan, aredl_names):
         dict.fromkeys(state["scanned_ids"])
     )
 
-    state["scanned_accounts"] = len(state["scanned_ids"])
-
 
 def main():
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -481,7 +442,7 @@ def main():
     try:
         while time.monotonic() - started < RUN_SECONDS:
 
-            # Resume an unfinished account before requesting another.
+            # Resume an unfinished account before choosing a new one.
             pending_ids = [
                 account_id
                 for account_id in state["pending_scans"]
@@ -491,17 +452,22 @@ def main():
             if pending_ids:
                 account_id = sorted(pending_ids)[0]
                 account = state["accounts_by_id"][account_id]
-                is_refresh = account_id in set(state["scanned_ids"])
+                is_refresh = (
+                    account_id in set(state["scanned_ids"])
+                )
 
             else:
-                # Get one random account directly from the API.
+                # Select one random account.
                 account = fetch_random_account(client)
                 requests_this_run += 1
 
                 if account is None:
-                    raise RuntimeError(
-                        "GDDL returned no account for a random-account request."
+                    print(
+                        "GDDL returned no account. Trying another "
+                        "account on the next run.",
+                        flush=True,
                     )
+                    break
 
                 account_id = account["id"]
                 state["accounts_by_id"][account_id] = account
@@ -514,7 +480,7 @@ def main():
                     account
                 )
 
-                # Persist the account before starting its submissions.
+                # Save the account before scanning its submissions.
                 save_state(state)
 
                 print(
@@ -524,8 +490,7 @@ def main():
 
             scan = state["pending_scans"][account_id]
 
-            # Finish this account before selecting another one.
-            # The runtime limit is checked only after the account finishes.
+            # Finish the selected account before selecting another.
             while True:
                 finished = process_submission_page(client, scan)
                 requests_this_run += 1
@@ -552,7 +517,7 @@ def main():
 
     except RateLimitReached as error:
         print(
-            f"{error} Stopping; progress saved.",
+            f"{error} Progress saved.",
             flush=True,
         )
 
