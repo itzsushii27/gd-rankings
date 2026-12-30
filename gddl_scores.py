@@ -192,15 +192,12 @@ class GDDLClient:
             )
 
             if response.status_code == 429:
-                retry_after = response.headers.get("Retry-After")
+    retry_after = response.headers.get("Retry-After")
 
-                try:
-                    wait_seconds = max(1.0, float(retry_after))
-                except (TypeError, ValueError):
-                    wait_seconds = min(
-                        60.0,
-                        5.0 * (attempt + 1)
-                    )
+    try:
+        wait_seconds = min(5.0, max(1.0, float(retry_after)))
+    except (TypeError, ValueError):
+        wait_seconds = 2.0
 
                 if attempt < MAX_RATE_LIMIT_RETRIES:
                     print(
