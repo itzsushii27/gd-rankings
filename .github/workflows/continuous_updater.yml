@@ -1,0 +1,111 @@
+
+name: Continuous GDDL and Leaderboard Cycle
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: continuous-gddl-controller
+  cancel-in-progress: false
+
+jobs:
+  cycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Run continuous update cycle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          dispatch_and_wait() {
+            local workflow="$1"
+            local previous_id run_id status conclusion
+
+            previous_id=$(gh run list \
+              --workflow "$workflow" \
+              --branch main \
+              --limit 1 \
+              --json databaseId \
+              --jq '.[0].databaseId // 0')
+
+            echo "Dispatching $workflow"
+            gh workflow run "$workflow" --ref main
+
+            run_id=""
+
+            # Find the newly dispatched run.
+            for attempt in $(seq 1 120); do
+              run_id=$(gh run list \
+                --workflow "$workflow" \
+                --branch main \
+                --limit 10 \
+                --json databaseId,event \
+                --jq '[.[] | select(.event == "workflow_dispatch")][0].databaseId // 0')
+
+              if [ "$run_id" != "0" ] && [ "$run_id" != "$previous_id" ]; then
+                break
+              fi
+
+              sleep 5
+            done
+
+            if [ -z "$run_id" ] || [ "$run_id" = "0" ] || [ "$run_id" = "$previous_id" ]; then
+              echo "Could not find the new $workflow run."
+              return 1
+            fi
+
+            echo "Waiting for $workflow run $run_id"
+
+            while true; do
+              status=$(gh run view "$run_id" --json status --jq '.status')
+
+              if [ "$status" = "completed" ]; then
+                break
+              fi
+
+              sleep 15
+            done
+
+            conclusion=$(gh run view "$run_id" --json conclusion --jq '.conclusion')
+
+            echo "$workflow finished: $conclusion"
+
+            if [ "$conclusion" != "success" ]; then
+              echo "$workflow failed. Stopping the cycle."
+              return 1
+            fi
+          }
+
+          # Run cycles for 5.5 hours, leaving time to start
+          # another controller before GitHub's job timeout.
+          while [ "$SECONDS" -lt 19800 ]; do
+            echo "=================================="
+            echo "STARTING GDDL COLLECTION"
+            echo "=================================="
+
+            dispatch_and_wait "gddl.yml"
+
+            echo "=================================="
+            echo "STARTING LEADERBOARD UPDATE"
+            echo "=================================="
+
+            dispatch_and_wait "update.yml"
+
+            echo "=================================="
+            echo "CYCLE COMPLETED"
+            echo "=================================="
+          done
+
+          echo "Starting the next controller run."
+
+          gh workflow run continuous-updater.yml --ref main
+
+          echo "Next controller successfully dispatched."
