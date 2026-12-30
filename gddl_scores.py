@@ -235,19 +235,60 @@ class GDDLClient:
         raise RuntimeError("GDDL request retry loop ended unexpectedly.")
 
 
+
 def fetch_random_account(client):
     """
-    Ask GDDL for exactly one random non-bot account.
-    This uses the same random-page approach as the Colab scanner.
+    Fetch one randomly selected GDDL account.
+    Cache the total account count so it only needs to be fetched once.
     """
+    if not hasattr(client, "account_total"):
+        payload = client.get(
+            "/user",
+            params={
+                "limit": 1,
+                "page": 0,
+                "excludeBots": True,
+            },
+        )
+
+        client.account_total = int(payload.get("total", 0))
+
+        if client.account_total <= 0:
+            raise RuntimeError("GDDL returned an invalid account total.")
+
+    random_page = random.randrange(client.account_total)
+
     payload = client.get(
         "/user",
         params={
             "limit": 1,
-            "page": "random",
-            "excludeBots": "true",
+            "page": random_page,
+            "excludeBots": True,
         },
     )
+
+    accounts = payload.get("data", [])
+
+    if not isinstance(accounts, list) or not accounts:
+        return None
+
+    account = accounts[0]
+
+    account_id = account.get("id")
+    name = (
+        account.get("username")
+        or account.get("name")
+        or account.get("global_name")
+    )
+
+    if account_id is None or not name:
+        return None
+
+    return {
+        "id": str(account_id),
+        "name": str(name).strip(),
+    }
+
 
     root = payload.get("data", payload)
 
